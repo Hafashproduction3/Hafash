@@ -40,7 +40,7 @@ export default function FolderDetailPage() {
   const [editForm, setEditForm] = useState({ name: "", description: "" });
   const [savingEdit, setSavingEdit] = useState(false);
 
-  // ✅ BULK SELECT STATE
+  // Bulk selection state
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
   const [deleting, setDeleting] = useState(false);
 
@@ -86,17 +86,19 @@ export default function FolderDetailPage() {
           try {
             const result = await refreshPhotoUrls(keysToRefresh);
             if (result.success) urlMap = result.urls;
-          } catch {}
+          } catch (error) {
+            console.error("[FOLDER_DETAIL] URL refresh failed:", error);
+          }
         }
 
-        const refreshed = rawPhotos
+        const refreshed = [...rawPhotos]
           .sort((a: any, b: any) => (a.order || 0) - (b.order || 0))
           .map((p: any) => ({
             ...p,
-            url: urlMap[p.storageKey] || p.url || '',
+            url: urlMap[p.storageKey] || p.url || "",
             thumbUrl: p.thumbKey
               ? (urlMap[p.thumbKey] || p.thumbUrl || p.url)
-              : (urlMap[p.storageKey] || p.url || ''),
+              : (urlMap[p.storageKey] || p.url || ""),
           }));
 
         setAllPhotos(refreshed);
@@ -109,7 +111,9 @@ export default function FolderDetailPage() {
     }
 
     load();
-    return () => { cancelled = true; };
+    return () => {
+      cancelled = true;
+    };
   }, [firestore, user, folderId]);
 
   const handleUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -144,8 +148,11 @@ export default function FolderDetailPage() {
     try {
       const profileRef = doc(firestore, "publicProfiles", user.uid);
       const snap = await getDoc(profileRef);
-      const existing: any[] = snap.data()?.portfolioPhotos || [];
+      if (!snap.exists()) {
+        throw new Error("Portfolio profile nahi mila.");
+      }
 
+      const existing: any[] = snap.data()?.portfolioPhotos || [];
       const newlyUploaded: any[] = [];
       const CONCURRENT = 3;
       let currentIndex = 0;
@@ -163,7 +170,7 @@ export default function FolderDetailPage() {
           fileSize: webpFile.size,
         });
 
-        if (!uploadResult.success || !uploadResult.uploadUrl) {
+        if (!uploadResult.success || !uploadResult.uploadUrl || !uploadResult.key) {
           throw new Error(uploadResult.error || "Upload URL failed");
         }
 
@@ -180,14 +187,14 @@ export default function FolderDetailPage() {
         });
 
         const photoId = Math.random().toString(36).substring(2, 11);
-        const publicUrl = `https://pub-e2f68400ff8d4c72ae59bfb07178b8a2.r2.dev/${uploadResult.key!}`;
+        const publicUrl = `https://cdn.hafash.pk/${uploadResult.key}`;
 
         const newPhoto = {
           id: photoId,
           url: publicUrl,
           thumbUrl: publicUrl,
-          storageKey: uploadResult.key!,
-          thumbKey: uploadResult.key!,
+          storageKey: uploadResult.key,
+          thumbKey: uploadResult.key,
           caption: "",
           folderId: folder.id,
           order: existing.length + newlyUploaded.length,
@@ -195,12 +202,14 @@ export default function FolderDetailPage() {
         };
 
         try {
-          const urlResult = await refreshPhotoUrls([uploadResult.key!]);
-          if (urlResult.success && urlResult.urls[uploadResult.key!]) {
-            newPhoto.url = urlResult.urls[uploadResult.key!];
-            newPhoto.thumbUrl = urlResult.urls[uploadResult.key!];
+          const urlResult = await refreshPhotoUrls([uploadResult.key]);
+          if (urlResult.success && urlResult.urls[uploadResult.key]) {
+            newPhoto.url = urlResult.urls[uploadResult.key];
+            newPhoto.thumbUrl = urlResult.urls[uploadResult.key];
           }
-        } catch {}
+        } catch (error) {
+          console.error("[PORTFOLIO_UPLOAD] URL refresh failed:", error);
+        }
 
         return newPhoto;
       };
@@ -230,19 +239,24 @@ export default function FolderDetailPage() {
 
       if (newlyUploaded.length > 0) {
         const updatedPhotos = [...existing, ...newlyUploaded];
-        await updateDoc(profileRef, {
-          portfolioPhotos: updatedPhotos,
-          updatedAt: new Date().toISOString(),
-        });
 
         const folders: any[] = snap.data()?.portfolioFolders || [];
         const updatedFolders = folders.map((f: any) => {
           if (f.id === folder.id) {
-            return { ...f, photoCount: updatedPhotos.filter((p: any) => p.folderId === f.id).length };
+            return {
+              ...f,
+              photoCount: updatedPhotos.filter((p: any) => p.folderId === f.id).length,
+            };
           }
           return f;
         });
-        await updateDoc(profileRef, { portfolioFolders: updatedFolders });
+
+        // Photos aur folder count ek hi Firestore write mein save honge.
+        await updateDoc(profileRef, {
+          portfolioPhotos: updatedPhotos,
+          portfolioFolders: updatedFolders,
+          updatedAt: new Date().toISOString(),
+        });
 
         setAllPhotos(updatedPhotos);
         setFolderPhotos(updatedPhotos.filter((p: any) => p.folderId === folder.id));
@@ -293,7 +307,7 @@ export default function FolderDetailPage() {
     }
   };
 
-  // ✅ BULK DELETE FUNCTION
+  // Bulk delete
   const handleBulkDelete = async () => {
     if (!user || !firestore || selectedIds.size === 0) return;
 
@@ -304,41 +318,44 @@ export default function FolderDetailPage() {
     try {
       const profileRef = doc(firestore, "publicProfiles", user.uid);
       const snap = await getDoc(profileRef);
-      const photos: any[] = snap.data()?.portfolioPhotos || [];
+      if (!snap.exists()) throw new Error("Portfolio profile nahi mila.");
 
-      // Selected photos ke storage keys collect karo
+      const data = snap.data();
+      const photos: any[] = data.portfolioPhotos || [];
       const photosToDelete = photos.filter((p: any) => selectedIds.has(p.id));
+
       const storageKeys: string[] = [];
       photosToDelete.forEach((p: any) => {
         if (p.storageKey) storageKeys.push(p.storageKey);
         if (p.thumbKey && p.thumbKey !== p.storageKey) storageKeys.push(p.thumbKey);
       });
 
-      // 1. Firestore se delete karo
       const updatedPhotos = photos.filter((p: any) => !selectedIds.has(p.id));
-      await updateDoc(profileRef, {
-        portfolioPhotos: updatedPhotos,
-        updatedAt: new Date().toISOString(),
-      });
-
-      // 2. Folder count update karo
-      const folders: any[] = snap.data()?.portfolioFolders || [];
+      const folders: any[] = data.portfolioFolders || [];
       const updatedFolders = folders.map((f: any) => {
         if (f.id === folder.id) {
-          return { ...f, photoCount: updatedPhotos.filter((p: any) => p.folderId === f.id).length };
+          return {
+            ...f,
+            photoCount: updatedPhotos.filter((p: any) => p.folderId === f.id).length,
+          };
         }
         return f;
       });
-      await updateDoc(profileRef, { portfolioFolders: updatedFolders });
 
-      // 3. R2 se files delete karo (background mein)
+      // Photos aur folder count ek hi Firestore write mein save honge.
+      await updateDoc(profileRef, {
+        portfolioPhotos: updatedPhotos,
+        portfolioFolders: updatedFolders,
+        updatedAt: new Date().toISOString(),
+      });
+
+      // R2 se files background mein delete karo.
       if (storageKeys.length > 0) {
         void deleteGalleryFiles(storageKeys).catch((e: any) =>
           console.error("[BULK_DELETE] R2:", e)
         );
       }
 
-      // 4. UI update karo
       setAllPhotos(updatedPhotos);
       setFolderPhotos(updatedPhotos.filter((p: any) => p.folderId === folder.id));
       setSelectedIds(new Set());
@@ -355,7 +372,6 @@ export default function FolderDetailPage() {
     }
   };
 
-  // ✅ SELECT/DESELECT TOGGLE
   const toggleSelect = (photoId: string) => {
     setSelectedIds((prev) => {
       const next = new Set(prev);
@@ -445,7 +461,6 @@ export default function FolderDetailPage() {
         updatedAt: new Date().toISOString(),
       });
 
-      // R2 se bhi delete karo
       const storageKeys: string[] = [];
       photosToDelete.forEach((p: any) => {
         if (p.storageKey) storageKeys.push(p.storageKey);
@@ -567,7 +582,7 @@ export default function FolderDetailPage() {
                   <div
                     className="h-full bg-primary transition-all duration-300"
                     style={{
-                      width: `${(uploadProgress.current / uploadProgress.total) * 100}%`,
+                      width: `${uploadProgress.total ? (uploadProgress.current / uploadProgress.total) * 100 : 0}%`,
                     }}
                   />
                 </div>
@@ -660,7 +675,7 @@ export default function FolderDetailPage() {
                 <div
                   key={photo.id}
                   className={`relative group aspect-square rounded-2xl overflow-hidden border-2 transition-all ${
-                    isSelected ? 'border-primary ring-2 ring-primary/40' : 'border-border/30'
+                    isSelected ? "border-primary ring-2 ring-primary/40" : "border-border/30"
                   }`}
                 >
                   {photo.thumbUrl || photo.url ? (
@@ -670,7 +685,7 @@ export default function FolderDetailPage() {
                       className="w-full h-full object-cover group-hover:scale-110 transition-transform duration-500"
                       loading="lazy"
                       decoding="async"
-                      style={{ background: 'var(--portfolio-card-bg)' }}
+                      style={{ background: "var(--portfolio-card-bg)" }}
                     />
                   ) : (
                     <div className="w-full h-full bg-muted flex items-center justify-center">
@@ -678,7 +693,6 @@ export default function FolderDetailPage() {
                     </div>
                   )}
 
-                  {/* ✅ CHECKBOX — top-left corner */}
                   <button
                     onClick={(e) => {
                       e.stopPropagation();
@@ -686,9 +700,10 @@ export default function FolderDetailPage() {
                     }}
                     className={`absolute top-2 left-2 z-10 w-8 h-8 rounded-full flex items-center justify-center transition-all ${
                       isSelected
-                        ? 'bg-primary text-primary-foreground'
-                        : 'bg-black/50 text-white opacity-0 group-hover:opacity-100'
+                        ? "bg-primary text-primary-foreground"
+                        : "bg-black/50 text-white opacity-0 group-hover:opacity-100"
                     }`}
+                    aria-label={isSelected ? "Deselect photo" : "Select photo"}
                   >
                     {isSelected ? (
                       <CheckSquare className="w-5 h-5" />
@@ -697,13 +712,11 @@ export default function FolderDetailPage() {
                     )}
                   </button>
 
-                  {/* ✅ PHOTO CLICK = TOGGLE SELECT (multi-select mode) */}
                   <div
                     className="absolute inset-0 cursor-pointer"
                     onClick={() => toggleSelect(photo.id)}
                   />
 
-                  {/* Hover actions — remove from folder */}
                   <div className="absolute inset-0 bg-black/60 opacity-0 group-hover:opacity-100 transition-opacity flex items-center justify-center gap-2 pointer-events-none">
                     <Button
                       size="icon"

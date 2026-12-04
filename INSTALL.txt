@@ -1,0 +1,62 @@
+HAFASH + COMPREFACE INTEGRATION PACK
+
+This is the CompreFace implementation (NOT the earlier Human.js approach).
+
+WHAT IT DOES
+- Photographer-only indexing using the existing `isOwner` check.
+- Loads every photo document in `galleries/{galleryId}/photos` in 100-photo Firestore pages.
+- Server fetches the original R2 object using `storageKey` and FACE_R2_PUBLIC_URL.
+- Server resizes/compresses each original to fit CompreFace's documented 5MB image limit.
+- Adds each gallery photo as a CompreFace subject named `g{galleryId}__p{photoId}`.
+  CompreFace documentation supports assigning a multi-person photo to one subject so a selfie
+  can match that photo subject.
+- Client selfie is sent to the server; server calls CompreFace recognize and filters results to
+  the current gallery's subject prefix. Only matching photo IDs/scores are returned.
+- CompreFace URL/API key remain server-side. Firestore faceIndexes contains subject mapping only.
+
+COPY
+Merge this pack's `src/` folder into the root of your Hafash project.
+
+ADD IMPORT TO src/app/gallery/[id]/GalleryClient.tsx
+import FaceRecognitionPanel from '@/components/gallery/FaceRecognitionPanel';
+
+ADD THIS COMPONENT INSIDE THE GALLERY'S UNLOCKED CONTENT JSX
+(Where `galleryId`, `gallery`, `isLoading`, `firestore`, `isOwner`, and `user` are in scope.)
+
+{galleryId && gallery && !isLoading && (
+  <FaceRecognitionPanel
+    galleryId={galleryId}
+    firestore={firestore}
+    isOwner={isOwner}
+    user={user}
+  />
+)}
+
+If a gallery has a password screen, render this component only after the existing password unlock.
+The server route also rejects common password/private flags, but if Hafash stores password state under
+another field or only in client session state, a signed unlock-token must be added before public selfie
+search is enabled for those protected galleries.
+
+SERVER ENVIRONMENT VARIABLES
+COMPREFACE_URL=https://YOUR-COMPREFACE-HOST
+COMPREFACE_API_KEY=YOUR_RECOGNITION_SERVICE_API_KEY
+FACE_R2_PUBLIC_URL=https://pub-e2f68400ff8d4c72ae59bfb7f78a2.r2.dev
+
+Use the real reachable CompreFace REST API base URL (the host serving `/api/v1`). The Next.js server
+must be able to reach it over the network. Never use NEXT_PUBLIC_ for COMPREFACE_API_KEY.
+FACE_R2_PUBLIC_URL must be the public base URL for the same R2 bucket that stores Hafash originals.
+
+IMPORTANT
+- CompreFace's recognition service stores face representations and, depending on its configuration,
+  uploaded face images. Treat that service/database as sensitive biometric data. Restrict network access,
+  backups, admin access, and retention; obtain appropriate consent and update Hafash's privacy notice.
+- This implementation uses one CompreFace subject per photo, not one subject per human. This is
+  intentional: a photo with several people maps to that photo, so a selfie can return all photos where
+  the person appears.
+- Search asks CompreFace for up to 1000 subject predictions per detected selfie face, then filters to
+  the current gallery. For very large shared CompreFace collections, a separate recognition service /
+  collection per tenant or gallery may be needed to avoid prediction truncation.
+- R2 is fetched server-side, so browser CORS is not required for indexing.
+- The normal GalleryClient photo loader, upload and download paths are not changed.
+- The code is prepared against the documented CompreFace REST API, but has not been run against your
+  actual CompreFace host/API key or live Firestore/R2 project. Test on a small test gallery first.

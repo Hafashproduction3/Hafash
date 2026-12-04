@@ -1,3 +1,4 @@
+
 "use client";
 
 import { useState, useMemo, useEffect, useRef } from 'react';
@@ -25,7 +26,7 @@ import {
 import { HafashLoader } from '@/components/ui/hafash-loader';
 import {
   requestUploadUrls,
-  completeUpload,
+  completeUploadBatch,
   startMultipartUpload,
   getMultipartPartUrl,
   finishMultipartUpload,
@@ -42,6 +43,7 @@ import {
   blobToFile
 } from '@/lib/upload-storage';
 import { serverActionLimiter, r2UploadLimiter } from '@/lib/rate-limiter';
+import { enqueueFaceIndex } from '@/lib/face-index-store';
 
 type UploadStepStatus =
   | 'queued'
@@ -75,7 +77,7 @@ interface FileItem {
 
 const PARALLEL_LIMIT = 4;
 const MAX_RETRIES = 3;
-const CIRCUIT_THRESHOLD = 5; // 5 consecutive failures → auto-pause
+const CIRCUIT_THRESHOLD = 5;
 
 // Multipart sirf 1 GiB se bari files ke liye.
 const MULTIPART_CHUNK_SIZE = 16 * 1024 * 1024;
@@ -83,10 +85,10 @@ const MULTIPART_THRESHOLD = 1024 * 1024 * 1024;
 const MULTIPART_PART_PARALLEL_LIMIT = 2;
 
 const THUMBNAIL_OPTIONS = {
-  maxSizeMB: 0.8,         // ✅ 800KB tak allow karein
-  maxWidthOrHeight: 1920, // ✅ Full HD resolution
+  maxSizeMB: 0.8,
+  maxWidthOrHeight: 1920,
   useWebWorker: true,
-  initialQuality: 0.9,    // ✅ High quality
+  initialQuality: 0.9,
   fileType: 'image/jpeg',
 };
 
@@ -493,8 +495,7 @@ export default function GalleryUploadPage() {
 
   /**
    * Upload one blob using a presigned R2 PUT URL.
-   * ✅ Wrapped in r2UploadLimiter — max 10/sec, max 4 concurrent.
-   * ✅ Timeout 3 min (pehle 15 min tha — hang par worker 15 min block rehta tha).
+   * Wrapped in r2UploadLimiter.
    * Returns the response ETag, required for multipart completion.
    */
   const uploadToR2 = (
@@ -548,7 +549,7 @@ export default function GalleryUploadPage() {
           reject(new Error('Upload aborted'));
         });
 
-        xhr.timeout = 180000; // ✅ 3 min (pehle 15 min tha)
+        xhr.timeout = 180000;
 
         xhr.addEventListener('timeout', () => {
           reject(new Error('Upload timeout'));
@@ -568,7 +569,6 @@ export default function GalleryUploadPage() {
 
   /**
    * Multipart upload is retained for originals larger than the threshold.
-   * ✅ Server actions rate limiter ke through jaate hain.
    */
   const uploadMultipartToR2 = async ({
     userId,
@@ -809,6 +809,71 @@ export default function GalleryUploadPage() {
 
     let currentIndex = 0;
 
+    // Bulk Firestore photo document creation.
+    const batchQueue: Array<{
+      item: FileItem;
+      originalKey: string;
+      thumbKey?: string;
+      file: File;
+      faceFile?: File | null;
+    }> = [];
+
+    const BATCH_SIZE = 10;
+
+    const processBatch = async (batch: typeof batchQueue) => {
+      if (batch.length === 0) return;
+
+      try {
+        const photos = batch.map(b => ({
+          id: b.item.id,
+          key: b.originalKey,
+          thumbKey: b.thumbKey,
+          originalKey: b.originalKey,
+          originalReady: true,
+          file: {
+            name: b.file.name,
+            size: b.file.size,
+            type: b.file.type
+          },
+        }));
+
+        const result = await completeUploadBatch({
+          userId: user!.uid,
+          galleryId: id,
+          photos,
+        });
+
+        if (!result.success) {
+          throw new Error(result.error);
+        }
+
+        for (const b of batch) {
+          updateFileStatus(b.item.id, {
+            status: 'completed',
+            progress: 100,
+            currentStep: '✅ Uploaded',
+            originalReady: true
+          });
+
+          tracker.add(b.item.name);
+          removePendingFile(id, b.item.id).catch(() => {});
+        }
+
+        setUploadedNames(new Set(tracker));
+        saveProgress(tracker);
+      } catch (err: any) {
+        for (const b of batch) {
+          updateFileStatus(b.item.id, {
+            status: 'error',
+            error: err.message,
+            currentStep: 'Failed'
+          });
+        }
+
+        throw err;
+      }
+    };
+
     const uploadSingleFile = async (
       item: FileItem,
       attempt = 1
@@ -836,14 +901,106 @@ export default function GalleryUploadPage() {
         });
 
         /*
-         * Start thumbnail generation immediately.
-         * Do not await it before preparing or uploading the original.
+         * Generate thumbnail immediately, in parallel with original upload.
          */
         const thumbnailPromise: Promise<File | null> = item.thumbFile
           ? Promise.resolve(item.thumbFile)
           : item.file.type.startsWith('image/')
             ? generateThumbnail(item.file)
             : Promise.resolve(null);
+
+        /*
+         * Face recognition will use this same thumbnail.
+         * It is assigned before batchQueue.push because Promise.all waits
+         * for thumbnailUploadPromise below.
+         */
+        let faceFile: File | null = null;
+
+        /*
+         * Thumbnail upload runs independently from original upload.
+         * The generated thumbnail is also retained for face indexing.
+         */
+        const thumbnailUploadPromise = (async (): Promise<string | undefined> => {
+          try {
+            const thumbFile = await thumbnailPromise;
+
+            if (!thumbFile) return undefined;
+
+            if (cancelRef.current || pauseRef.current) {
+              return undefined;
+            }
+
+            faceFile = thumbFile;
+
+            setFiles(prev => prev.map(f =>
+              f.id === item.id
+                ? {
+                    ...f,
+                    thumbFile,
+                    thumbSize: thumbFile.size,
+                  }
+                : f
+            ));
+
+            const result = await serverActionLimiter.run(() =>
+              requestUploadUrls({
+                userId: user!.uid,
+                galleryId: id,
+                files: [{
+                  id: 'thumbnail',
+                  fileName: `thumb_${item.name}`,
+                  contentType: 'image/jpeg',
+                  fileSize: thumbFile.size,
+                }],
+              })
+            );
+
+            if (!result.success) {
+              console.warn(
+                '[THUMBNAIL] Could not authorize thumbnail upload:',
+                item.name
+              );
+              return undefined;
+            }
+
+            const thumbResult = result.results.find(
+              r => r.id === 'thumbnail'
+            );
+
+            if (!thumbResult || !thumbResult.success) {
+              console.warn(
+                '[THUMBNAIL] Thumbnail upload authorization failed:',
+                item.name
+              );
+              return undefined;
+            }
+
+            if (cancelRef.current || pauseRef.current) {
+              return undefined;
+            }
+
+            const thumbSuccess = thumbResult as {
+              uploadUrl: string;
+              key: string;
+            };
+
+            await uploadToR2(
+              thumbSuccess.uploadUrl,
+              thumbFile
+            );
+
+            return thumbSuccess.key;
+          } catch (error) {
+            console.warn(
+              '[THUMBNAIL] Thumbnail upload failed:',
+              item.name,
+              error
+            );
+
+            // Thumbnail failure must not fail original photo upload.
+            return undefined;
+          }
+        })();
 
         const fileToUpload = await generateCompressedOriginal(item.file);
 
@@ -881,7 +1038,6 @@ export default function GalleryUploadPage() {
 
         /*
          * Original upload begins independently.
-         * For the current 124 MB test files, this uses a single PUT.
          * Multipart is retained only for files above 1 GiB.
          */
         const originalUploadPromise = (async (): Promise<string> => {
@@ -954,91 +1110,20 @@ export default function GalleryUploadPage() {
           return originalSuccess.key;
         })();
 
-        /*
-         * Thumbnail generation, authorization and upload run in parallel
-         * with the original upload. Thumbnail errors are non-fatal.
-         */
-        const thumbnailUploadPromise = (async (): Promise<string | undefined> => {
-          try {
-            const thumbFile = await thumbnailPromise;
-
-            if (!thumbFile) return undefined;
-
-            if (cancelRef.current || pauseRef.current) {
-              return undefined;
-            }
-
-            setFiles(prev => prev.map(f =>
-              f.id === item.id
-                ? {
-                    ...f,
-                    thumbFile,
-                    thumbSize: thumbFile.size,
-                  }
-                : f
-            ));
-
-            const result = await serverActionLimiter.run(() =>
-              requestUploadUrls({
-                userId: user!.uid,
-                galleryId: id,
-                files: [{
-                  id: 'thumbnail',
-                  fileName: `thumb_${item.name}`,
-                  contentType: 'image/jpeg',
-                  fileSize: thumbFile.size,
-                }],
-              })
-            );
-
-            if (!result.success) return undefined;
-
-            const thumbResult = result.results.find(
-              r => r.id === 'thumbnail'
-            );
-
-            if (!thumbResult || !thumbResult.success) {
-              return undefined;
-            }
-
-            if (cancelRef.current || pauseRef.current) {
-              return undefined;
-            }
-
-            const thumbSuccess = thumbResult as {
-              uploadUrl: string;
-              key: string;
-            };
-
-            await uploadToR2(thumbSuccess.uploadUrl, thumbFile);
-
-            return thumbSuccess.key;
-          } catch {
-            // Thumbnail failure must not fail the original upload.
-            return undefined;
-          }
-        })();
-
         let originalKey: string | undefined;
         let thumbKey: string | undefined;
 
         /*
          * Wait for both tasks before finalizing the gallery record.
-         * If original upload fails, wait for the thumbnail task to settle
-         * before retrying, preventing overlapping attempts for this file.
+         * Thumbnail failure is handled internally and returns undefined.
          */
-        try {
-          const [uploadedOriginalKey, uploadedThumbKey] = await Promise.all([
-            originalUploadPromise,
-            thumbnailUploadPromise,
-          ]);
+        const [uploadedOriginalKey, uploadedThumbKey] = await Promise.all([
+          originalUploadPromise,
+          thumbnailUploadPromise,
+        ]);
 
-          originalKey = uploadedOriginalKey;
-          thumbKey = uploadedThumbKey;
-        } catch (uploadError) {
-          await thumbnailUploadPromise;
-          throw uploadError;
-        }
+        originalKey = uploadedOriginalKey;
+        thumbKey = uploadedThumbKey;
 
         if (!originalKey) {
           throw new Error('Original upload did not return a storage key.');
@@ -1066,40 +1151,24 @@ export default function GalleryUploadPage() {
           currentStep: 'Saving photo to gallery...',
         });
 
-        const completionResult = await serverActionLimiter.run(() =>
-          completeUpload({
-            userId: user!.uid,
-            galleryId: id,
-            task: {
-              id: item.id,
-              key: originalKey!,
-              thumbKey,
-              originalKey,
-              originalReady: true,
-              file: {
-                name: item.name,
-                size: fileToUpload.size,
-                type: fileToUpload.type,
-              },
-            },
-          })
-        );
+        // Add uploaded photo to Firestore batch.
+        batchQueue.push({
+          item,
+          originalKey,
+          thumbKey,
+          file: fileToUpload,
+          faceFile,
+        });
 
-        if (!completionResult.success) {
-          throw new Error(
-            completionResult.error ||
-            'Photo uploaded but gallery finalization failed.'
-          );
+        if (batchQueue.length >= BATCH_SIZE) {
+          await processBatch(batchQueue.splice(0, BATCH_SIZE));
         }
 
         updateFileStatus(item.id, {
-          status: "completed",
-          progress: 100,
-          currentStep: "✅ Uploaded",
-          originalReady: true,
+          status: "syncing",
+          currentStep: "Saved to batch",
         });
 
-        // ✅ Success — consecutive failure counter reset
         consecutiveFailuresRef.current = 0;
 
         tracker.add(item.name);
@@ -1157,8 +1226,8 @@ export default function GalleryUploadPage() {
           retryCount: attempt,
         });
 
-        // ✅ Circuit breaker — 5 consecutive failures → auto-pause
         consecutiveFailuresRef.current++;
+
         if (
           consecutiveFailuresRef.current >= CIRCUIT_THRESHOLD &&
           !pauseRef.current &&
@@ -1166,6 +1235,7 @@ export default function GalleryUploadPage() {
         ) {
           pauseRef.current = true;
           setIsPaused(true);
+
           toast({
             variant: 'destructive',
             title: '⚠️ Upload auto-paused',
@@ -1193,6 +1263,11 @@ export default function GalleryUploadPage() {
     );
 
     await Promise.all(workers);
+
+    // Process remaining items in the final incomplete batch.
+    if (batchQueue.length > 0) {
+      await processBatch(batchQueue.splice(0, batchQueue.length));
+    }
 
     setIsUploading(false);
 
@@ -1243,6 +1318,7 @@ export default function GalleryUploadPage() {
 
   const retryFailed = () => {
     consecutiveFailuresRef.current = 0;
+
     setFiles(prev => prev.map(f =>
       f.status === 'error'
         ? {
@@ -1356,6 +1432,10 @@ export default function GalleryUploadPage() {
       etaMinutes: Math.round(etaSeconds / 60),
     };
   }, [files]);
+
+  useEffect(() => {
+    if (isDone && stats.isComplete && id) enqueueFaceIndex(id);
+  }, [isDone, stats.isComplete, id]);
 
   if (authLoading || dataLoading || isRestoring) {
     return <HafashLoader text="Preparing Your Luxury Assets..." />;

@@ -1,8 +1,12 @@
 import { Metadata } from 'next';
 import { adminDb } from '@/lib/firebase-admin';
 
-export async function generateMetadata({ params }: { params: { id: string } }): Promise<Metadata> {
-  const galleryId = params.id;
+export async function generateMetadata({
+  params,
+}: {
+  params: Promise<{ id: string }>;
+}): Promise<Metadata> {
+  const { id: galleryId } = await params;
   
   try {
     if (!adminDb) return { title: 'Hafash Gallery' };

@@ -11,6 +11,7 @@ import { NotificationPermission } from '@/components/network/NotificationPermiss
 import { stopImpersonating } from '@/lib/impersonate';
 import { GlobalBanner } from '@/components/layout/GlobalBanner';
 import { ContactSupportWidget } from '@/components/dashboard/ContactSupportWidget'; // 👈 Import kiya
+import GlobalFaceIndexer from '@/components/gallery/GlobalFaceIndexer';
 
 export default function DashboardLayout({ children }: { children: React.ReactNode }) {
   const { user, loading } = useUser();
@@ -81,6 +82,9 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
 
       {/* ═══ NOTIFICATION PERMISSION POPUP ═══ */}
       <NotificationPermission />
+
+      {/* ═══ BACKGROUND FACE INDEXER (upload ke baad chalta hai) ═══ */}
+      <GlobalFaceIndexer />
     </div>
   );
 }

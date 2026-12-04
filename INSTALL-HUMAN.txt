@@ -1,0 +1,18 @@
+HAFASH HUMAN.JS BROWSER-ONLY MVP
+
+This package replaces the CompreFace-backed FaceRecognitionPanel component with a browser-only Human.js implementation.
+
+COPY
+Merge this package's src/ folder into the root of your Hafash project and REPLACE:
+src/components/gallery/FaceRecognitionPanel.tsx
+
+IMPORTANT
+- Keep the existing GalleryClient import and JSX component placement. The props are unchanged.
+- Keep public/libs/human.js. The component loads it from /libs/human.js.
+- No CompreFace URL, API key, Docker, VPS, or new environment variables are needed.
+- Existing face-index and face-search API routes are not used by this component. Do not delete them yet; they can be removed after the new feature is tested.
+- This version scans gallery images in the visitor's browser at search time. It does NOT create a persistent photographer-side index. Embeddings are kept in memory only and are not written to Firestore.
+- The component expects gallery photo documents under galleries/{galleryId}/photos, ordered by `order`, and uses storageKey to construct a public R2 URL (fallback: masterUrl/url/downloadUrl).
+- The browser must be able to fetch the R2 public objects with CORS enabled. If R2 CORS blocks fetch, images will be skipped; configure the bucket CORS for your Hafash domain before production.
+- The component is an MVP and has not been tested against the live Hafash Firebase/R2 project. Test on a small gallery first. Matching is probabilistic, not guaranteed.
+- Obtain appropriate client consent and update the privacy notice before enabling face recognition publicly.

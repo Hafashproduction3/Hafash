@@ -39,7 +39,7 @@ const nextConfig: NextConfig = {
       },
       {
         protocol: 'https',
-        hostname: 'pub-e2f68400ff8d4c72ae59bfb07178b8a2.r2.dev',
+        hostname: 'cdn.hafash.pk',
         port: '',
         pathname: '/**',
       },

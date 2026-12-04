@@ -1,3 +1,4 @@
+
 'use server';
 
 import { getSubscriptionInfo } from '@/lib/subscription/status';
@@ -8,21 +9,35 @@ import { incrementStorageCounter } from '@/lib/storage/counters';
 import type { MultipartCompletedPart } from '@/lib/storage/storage';
 
 const R2_PUBLIC_URL =
-  'https://pub-e2f68400ff8d4c72ae59bfb07178b8a2.r2.dev';
+  'https://cdn.hafash.pk';
+
+const LEGACY_R2_HOST = 'pub-e2f68400ff8d4c72ae59bfb07178b8a2.r2.dev';
 
 function getPublicUrl(key: string | null | undefined): string {
   if (!key) return '';
-  if (key.startsWith('http://') || key.startsWith('https://')) return key;
+
+  if (key.startsWith('http://') || key.startsWith('https://')) {
+    try {
+      const url = new URL(key);
+      if (url.hostname === LEGACY_R2_HOST) {
+        url.protocol = 'https:';
+        url.host = 'cdn.hafash.pk';
+      }
+      return url.toString();
+    } catch {
+      return key;
+    }
+  }
+
   return `${R2_PUBLIC_URL}/${key}`;
 }
 
-// ✅ Signed URL cache (6 din tak)
+// Signed URL cache (6 din tak)
 const signedUrlCache = new Map<string, { url: string; expires: number }>();
 const CACHE_TTL = 6 * 24 * 60 * 60 * 1000;
 
 /**
- * ✅ Upload permission check
- * ⚠️ NO Firebase Auth call — Firestore email se kaam chalta hai.
+ * Upload permission check.
  */
 async function checkUploadPermission(
   userId: string,
@@ -40,7 +55,7 @@ async function checkUploadPermission(
     return { success: false as const, error: 'Invalid upload details.' };
   }
 
-  // 👇 PORTFOLIO UPLOADS BYPASS 👇
+  // Portfolio uploads bypass
   if (galleryId === 'portfolio') {
     return { success: true as const };
   }
@@ -54,7 +69,6 @@ async function checkUploadPermission(
 
   const rawData = userSnap.data() || {};
 
-  // 🛑 SECURITY CHECK: suspended user
   if (rawData.isSuspended === true) {
     return {
       success: false as const,
@@ -63,7 +77,6 @@ async function checkUploadPermission(
     };
   }
 
-  // ✅ admin.auth().getUser() HATA DIYA — Firestore email hi kaafi
   const subscriptionStatus =
     rawData.subscriptionStatus ||
     (rawData.subscriptionNextRenewal &&
@@ -116,7 +129,9 @@ function validateMultipartKey(
   key: string
 ): boolean {
   if (!userId || !galleryId || !key) return false;
+
   const expectedPrefix = `uploads/${userId}/${galleryId}/`;
+
   return (
     key.startsWith(expectedPrefix) &&
     !key.includes('..') &&
@@ -126,7 +141,7 @@ function validateMultipartKey(
 }
 
 /**
- * Internal URL generator (no permission check).
+ * Internal URL generator.
  */
 async function generateUploadUrl(
   userId: string,
@@ -136,11 +151,14 @@ async function generateUploadUrl(
 ): Promise<{ uploadUrl: string; key: string }> {
   const fileId = crypto.randomUUID();
   const extension = fileName.split('.').pop() || 'bin';
+
   const safeExtension = /^[a-zA-Z0-9]{1,10}$/.test(extension)
     ? extension
     : 'bin';
+
   const key = `uploads/${userId}/${galleryId}/${fileId}.${safeExtension}`;
   const uploadUrl = await storage.getSignedUploadUrl(key, contentType, 300);
+
   return { uploadUrl, key };
 }
 
@@ -171,6 +189,7 @@ export async function requestUploadUrl({
     if (contentType && contentType.startsWith('video/')) {
       const userSnap = await adminDb.collection('users').doc(userId).get();
       const userData = userSnap.data();
+
       if (userData?.featureOverrides?.allowVideoUpload === false) {
         return {
           success: false,
@@ -190,14 +209,15 @@ export async function requestUploadUrl({
   } catch (error: unknown) {
     const message =
       error instanceof Error ? error.message : 'Internal error.';
+
     console.error('[DEBUG] Upload auth failure:', error);
+
     return { success: false, error: message };
   }
 }
 
 /**
  * Request upload URLs for multiple files.
- * ✅ Sirf EK permission check poore batch ke liye — parallel firestore/auth calls nahi.
  */
 export async function requestUploadUrls({
   userId,
@@ -233,7 +253,6 @@ export async function requestUploadUrls({
 
   const totalSize = normalized.reduce((sum, f) => sum + f.fileSize, 0);
 
-  // ✅ EK permission check — poore batch ke total size pe
   const permission = await checkUploadPermission(
     userId,
     totalSize,
@@ -252,13 +271,14 @@ export async function requestUploadUrls({
     };
   }
 
-  // Video check — ek dafa poore batch ke liye
   const hasVideo = normalized.some((f) =>
     f.contentType.startsWith('video/')
   );
+
   if (hasVideo && adminDb) {
     const userSnap = await adminDb.collection('users').doc(userId).get();
     const userData = userSnap.data();
+
     if (userData?.featureOverrides?.allowVideoUpload === false) {
       return {
         success: false,
@@ -272,7 +292,6 @@ export async function requestUploadUrls({
     }
   }
 
-  // ✅ Parallel URL generation — koi permission check nahi andar
   const results = await Promise.all(
     normalized.map(async (file) => {
       try {
@@ -282,6 +301,7 @@ export async function requestUploadUrls({
           file.fileName,
           file.contentType
         );
+
         return { id: file.id, success: true, uploadUrl, key };
       } catch (error: unknown) {
         return {
@@ -344,6 +364,7 @@ export async function startMultipartUpload({
     if (contentType && contentType.startsWith('video/')) {
       const userSnap = await adminDb.collection('users').doc(userId).get();
       const userData = userSnap.data();
+
       if (userData?.featureOverrides?.allowVideoUpload === false) {
         return {
           success: false,
@@ -353,6 +374,7 @@ export async function startMultipartUpload({
     }
 
     const extension = fileName.split('.').pop() || 'bin';
+
     const safeExtension = /^[a-zA-Z0-9]{1,10}$/.test(extension)
       ? extension
       : 'bin';
@@ -464,6 +486,7 @@ export async function finishMultipartUpload({
     await storage.completeMultipartUpload(key, uploadId, parts);
 
     const exists = await storage.fileExists(key);
+
     if (!exists) {
       return {
         success: false,
@@ -522,103 +545,162 @@ export async function abortMultipartUpload({
 }
 
 /**
- * Save uploaded photo metadata in Firestore.
- * ✅ Sharded counters + race-safe photoCount.
- * ⚠️ NO clearStorageStatsCache — cache TTL pe expire hoga.
- * ⚠️ NO fileExists R2 HEAD call — client ne PUT 200 pe verify kiya.
+ * BATCH COMPLETE UPLOAD
+ *
+ * FIX:
+ * 1. Transaction ki saari reads pehle hoti hain.
+ * 2. Uske baad hi writes hoti hain.
+ * 3. Existing photos dobara count nahi hoti.
+ * 4. User storage counter sirf new photos ke liye update hota hai.
+ * 5. Gallery photoCount sirf new photos se increase hota hai.
  */
-export async function completeUpload({
+export async function completeUploadBatch({
   userId,
   galleryId,
-  task,
+  photos,
 }: {
   userId: string;
   galleryId: string;
-  task: {
+  photos: Array<{
     id: string;
     key: string;
     thumbKey?: string;
     originalKey?: string | null;
     originalReady?: boolean;
     file: { name: string; size: number; type: string };
-  };
+  }>;
 }) {
   if (!adminDb || !admin) {
     return { success: false, error: 'Database offline.' };
   }
 
+  if (!userId || !galleryId || !Array.isArray(photos)) {
+    return { success: false, error: 'Invalid upload batch details.' };
+  }
+
+  if (photos.length === 0) {
+    return { success: true };
+  }
+
   try {
-    const galleryRef = adminDb.collection('galleries').doc(galleryId);
+    // Duplicate IDs ko ek hi dafa process karo.
+    const uniquePhotos = Array.from(
+      new Map(
+        photos
+          .filter((p) => p && p.id && p.key && p.file)
+          .map((p) => [p.id, p])
+      ).values()
+    );
 
-    const assetUrl = getPublicUrl(task.key);
-    const thumbUrl = task.thumbKey ? getPublicUrl(task.thumbKey) : assetUrl;
-    const originalUrl =
-      task.originalKey && task.originalReady
-        ? getPublicUrl(task.originalKey)
-        : null;
-
-    const photosRef = galleryRef.collection('photos');
-    const photoDocRef = photosRef.doc(task.id);
-    const photoSnap = await photoDocRef.get();
-
-    const isNewPhoto = !photoSnap.exists;
-    const fileBytes = task.file.size || 0;
-
-    if (photoSnap.exists && task.originalReady) {
-      const prevSize = Number(photoSnap.data()?.originalSize) || 0;
-      const deltaBytes = fileBytes - prevSize;
-
-      await photoDocRef.update({
-        originalKey: task.originalKey,
-        originalUrl,
-        originalReady: true,
-        originalSize: task.file.size,
-        originalUpdatedAt: new Date().toISOString(),
-      });
-
-      if (deltaBytes !== 0) {
-        await incrementStorageCounter(userId, deltaBytes, 0);
-      }
-    } else if (isNewPhoto) {
-      await photoDocRef.set({
-        id: task.id,
-        url: assetUrl,
-        masterUrl: assetUrl,
-        thumbUrl,
-        thumbKey: task.thumbKey || null,
-        storageKey: task.key,
-        previewKey: task.key,
-        originalKey: task.originalKey || null,
-        originalUrl,
-        originalReady: task.originalReady || false,
-        fileName: task.file.name,
-        fileSize: task.file.size,
-        contentType: task.file.type,
-        isFavorite: false,
-        order: Date.now(),
-        uploadedAt: new Date().toISOString(),
-      });
-
-      await incrementStorageCounter(userId, fileBytes, 1);
+    if (uniquePhotos.length === 0) {
+      return { success: false, error: 'No valid photos in upload batch.' };
     }
 
-    // ✅ Race-safe photoCount — parallel uploads mein bhi sahi
-    await galleryRef.update({
-      photoCount: isNewPhoto
-        ? admin.firestore.FieldValue.increment(1)
-        : admin.firestore.FieldValue.increment(0),
-      updatedAt: new Date().toISOString(),
+    const galleryRef = adminDb.collection('galleries').doc(galleryId);
+    const userRef = adminDb.collection('users').doc(userId);
+
+    await adminDb.runTransaction(async (transaction) => {
+      // STEP 1: Pehle gallery aur user read karo.
+      const gallerySnap = await transaction.get(galleryRef);
+      const userSnap = await transaction.get(userRef);
+
+      if (!gallerySnap.exists) {
+        throw new Error('Gallery not found.');
+      }
+
+      if (!userSnap.exists) {
+        throw new Error('User profile not found.');
+      }
+
+      // STEP 2: Saare photo documents read karo.
+      // IMPORTANT: Is point tak transaction mein koi write nahi hui.
+      const photoRefs = uniquePhotos.map((p) =>
+        galleryRef.collection('photos').doc(p.id)
+      );
+
+      const photoSnaps = await Promise.all(
+        photoRefs.map((photoRef) => transaction.get(photoRef))
+      );
+
+      // STEP 3: Sirf naye photos select karo.
+      const newPhotos = uniquePhotos.filter(
+        (_, index) => !photoSnaps[index].exists
+      );
+
+      // Agar sab photos pehle se maujood hain to counter update nahi hoga.
+      if (newPhotos.length === 0) {
+        return;
+      }
+
+      const newBytes = newPhotos.reduce(
+        (total, photo) => total + Math.max(0, Number(photo.file.size) || 0),
+        0
+      );
+
+      const newFiles = newPhotos.length;
+
+      // STEP 4: Ab saari reads complete hain. Ab writes shuru karo.
+      for (const p of newPhotos) {
+        const photoRef = galleryRef.collection('photos').doc(p.id);
+
+        const assetUrl = getPublicUrl(p.key);
+        const thumbUrl = p.thumbKey
+          ? getPublicUrl(p.thumbKey)
+          : assetUrl;
+
+        const originalUrl =
+          p.originalKey && p.originalReady
+            ? getPublicUrl(p.originalKey)
+            : null;
+
+        transaction.set(photoRef, {
+          id: p.id,
+          url: assetUrl,
+          masterUrl: assetUrl,
+          thumbUrl,
+          thumbKey: p.thumbKey || null,
+          storageKey: p.key,
+          previewKey: p.key,
+          originalKey: p.originalKey || null,
+          originalUrl,
+          originalReady: p.originalReady || false,
+          fileName: p.file.name,
+          fileSize: p.file.size,
+          contentType: p.file.type,
+          isFavorite: false,
+          order: Date.now(),
+          uploadedAt: new Date().toISOString(),
+        });
+      }
+
+      // User storage counters: sirf naye photos ka size/count.
+      transaction.update(userRef, {
+        storageUsedBytes: admin.firestore.FieldValue.increment(newBytes),
+        storageFileCount: admin.firestore.FieldValue.increment(newFiles),
+      });
+
+      // Gallery count: sirf naye photos.
+      const currentCount = Number(gallerySnap.data()?.photoCount) || 0;
+
+      transaction.update(galleryRef, {
+        photoCount: currentCount + newFiles,
+        updatedAt: new Date().toISOString(),
+      });
     });
 
-    // ❌ clearStorageStatsCache — HATA DIYA. Cache 5min TTL pe khud expire hoga.
+    // Upload ke baad cached storage stats refresh hon.
+    clearStorageStatsCache(userId);
 
     return { success: true };
   } catch (error: unknown) {
-    console.error('[DEBUG] Sync failure:', error);
+    console.error('[BATCH_COMPLETE_ERROR]', error);
 
     return {
       success: false,
-      error: error instanceof Error ? error.message : 'Sync failed.',
+      error:
+        error instanceof Error
+          ? error.message
+          : 'Could not complete upload batch.',
     };
   }
 }
@@ -647,6 +729,7 @@ export async function refreshPhotoUrls(keys: string[]): Promise<{
 
     for (const key of uniqueKeys) {
       const cached = signedUrlCache.get(key);
+
       if (cached && cached.expires > now) {
         urlMap[key] = cached.url;
       } else {
@@ -659,7 +742,9 @@ export async function refreshPhotoUrls(keys: string[]): Promise<{
         keysToFetch.map(async (key) => {
           try {
             const signedUrl = await storage.getSignedUrl(key, 604800);
+
             urlMap[key] = signedUrl;
+
             signedUrlCache.set(key, {
               url: signedUrl,
               expires: now + CACHE_TTL,
@@ -669,6 +754,7 @@ export async function refreshPhotoUrls(keys: string[]): Promise<{
               `[SIGNED_URL_FAIL] ${key}`,
               err instanceof Error ? err.message : err
             );
+
             urlMap[key] = getPublicUrl(key);
           }
         })
@@ -697,6 +783,7 @@ export async function deleteGalleryFiles(storageKeys: string[]) {
 
         try {
           const deletePromise = storage.deleteFile(key);
+
           const timeoutPromise = new Promise<never>((_, reject) =>
             setTimeout(() => reject(new Error('Timeout')), 5000)
           );
@@ -707,6 +794,7 @@ export async function deleteGalleryFiles(storageKeys: string[]) {
             `[SERVER_DELETE] Failed: ${key}`,
             error instanceof Error ? error.message : error
           );
+
           throw error;
         }
       })
@@ -754,18 +842,21 @@ export async function deletePhoto({
       .collection('photos')
       .doc(photoId);
 
-    // ✅ Pehle size padho, phir delete karo
+    // Pehle size padho, phir delete karo.
     const photoSnap = await photoDocRef.get();
     const photoData = photoSnap.data();
+
     const deleteBytes =
       Number(photoData?.originalSize) ||
       Number(photoData?.fileSize) ||
       0;
+
     const photoExists = photoSnap.exists;
 
     await photoDocRef.delete();
 
     const galleryRef = adminDb.collection('galleries').doc(galleryId);
+
     await galleryRef.update({
       photoCount: admin.firestore.FieldValue.increment(
         photoExists ? -1 : 0
@@ -773,7 +864,7 @@ export async function deletePhoto({
       updatedAt: new Date().toISOString(),
     });
 
-    // ✅ Sharded counter decrement
+    // Sharded counter decrement.
     if (userId && photoExists) {
       await incrementStorageCounter(userId, -deleteBytes, -1);
     }
@@ -782,7 +873,6 @@ export async function deletePhoto({
       await deleteGalleryFiles(storageKeys.filter(Boolean));
     }
 
-    // ✅ Delete ke baad cache clear (manual case — safe hai)
     if (userId) {
       clearStorageStatsCache(userId);
     }
@@ -801,7 +891,9 @@ export async function deletePhoto({
 export async function getMusicSignedUrl(key: string) {
   try {
     if (!key) return { success: false, error: 'Missing key' };
+
     const url = await storage.getSignedUrl(key, 604800);
+
     return { success: true, url };
   } catch (error: unknown) {
     return {
@@ -815,7 +907,9 @@ export async function getMusicSignedUrl(key: string) {
 export async function getFreshMusicUrl(storageKey: string) {
   try {
     if (!storageKey) return { success: false, error: 'Missing key' };
+
     const url = await storage.getSignedUrl(storageKey, 604800);
+
     return { success: true, url };
   } catch (error: unknown) {
     return {
@@ -829,7 +923,9 @@ export async function getFreshMusicUrl(storageKey: string) {
 export async function getOriginalDownloadUrl(originalKey: string) {
   try {
     if (!originalKey) return { success: false, error: 'Missing key' };
+
     const url = await storage.getSignedUrl(originalKey, 604800);
+
     return { success: true, url };
   } catch (error: unknown) {
     return {

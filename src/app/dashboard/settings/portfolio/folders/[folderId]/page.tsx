@@ -148,6 +148,8 @@ export default function FolderDetailPage() {
       const newlyUploaded: any[] = [];
       const CONCURRENT = 3;
       let currentIndex = 0;
+
+
       let completedCount = 0;
       let failedCount = 0;
 
@@ -179,7 +181,7 @@ export default function FolderDetailPage() {
         });
 
         const photoId = Math.random().toString(36).substring(2, 11);
-        const publicUrl = `https://pub-e2f68400ff8d4c72ae59bfb07178b8a2.r2.dev/${uploadResult.key!}`;
+        const publicUrl = `https://cdn.hafash.pk/${uploadResult.key!}`;
 
         const newPhoto = {
           id: photoId,
@@ -229,11 +231,6 @@ export default function FolderDetailPage() {
 
       if (newlyUploaded.length > 0) {
         const updatedPhotos = [...existing, ...newlyUploaded];
-        await updateDoc(profileRef, {
-          portfolioPhotos: updatedPhotos,
-          updatedAt: new Date().toISOString(),
-        });
-
         const folders: any[] = snap.data()?.portfolioFolders || [];
         const updatedFolders = folders.map((f: any) => {
           if (f.id === folder.id) {
@@ -241,7 +238,13 @@ export default function FolderDetailPage() {
           }
           return f;
         });
-        await updateDoc(profileRef, { portfolioFolders: updatedFolders });
+
+        // Same Firestore document: photos + folder count ek hi write mein save.
+        await updateDoc(profileRef, {
+          portfolioPhotos: updatedPhotos,
+          portfolioFolders: updatedFolders,
+          updatedAt: new Date().toISOString(),
+        });
 
         setAllPhotos(updatedPhotos);
         setFolderPhotos(updatedPhotos.filter((p: any) => p.folderId === folder.id));
@@ -312,11 +315,6 @@ export default function FolderDetailPage() {
       });
 
       const updatedPhotos = photos.filter((p: any) => !selectedIds.has(p.id));
-      await updateDoc(profileRef, {
-        portfolioPhotos: updatedPhotos,
-        updatedAt: new Date().toISOString(),
-      });
-
       const folders: any[] = snap.data()?.portfolioFolders || [];
       const updatedFolders = folders.map((f: any) => {
         if (f.id === folder.id) {
@@ -324,7 +322,13 @@ export default function FolderDetailPage() {
         }
         return f;
       });
-      await updateDoc(profileRef, { portfolioFolders: updatedFolders });
+
+      // Same Firestore document: photos + folder count ek hi write mein save.
+      await updateDoc(profileRef, {
+        portfolioPhotos: updatedPhotos,
+        portfolioFolders: updatedFolders,
+        updatedAt: new Date().toISOString(),
+      });
 
       if (storageKeys.length > 0) {
         void deleteGalleryFiles(storageKeys).catch((e: any) =>

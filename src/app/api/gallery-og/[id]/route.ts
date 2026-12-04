@@ -8,7 +8,7 @@ export const runtime = 'nodejs';
 const FALLBACK_IMAGE = 'https://hafash.pk/hafash-logo.png';
 
 const R2_PUBLIC_URL =
-  'https://pub-e2f68400ff8d4c72ae59bfb07178b8a2.r2.dev';
+  'https://cdn.hafash.pk';
 
 const MAX_IMAGE_SIZE = 15 * 1024 * 1024;
 
