@@ -497,10 +497,10 @@ async function urlExists(url: string): Promise<boolean> {
 function humanConfig(backend: string, detectorModel: string | null) {
   const detector: Record<string, unknown> = {
     rotation: true,
-    maxDetected: 40,
+    maxDetected: 15,
     minConfidence: 0.3,
     iouThreshold: 0.2,
-    scale: 1.4,
+    scale: 1.0,
     skipFrames: 0,
     skipTime: 0,
   };
@@ -547,8 +547,14 @@ function getHuman(): Promise<HumanApi> {
 
       let lastError: unknown = null;
 
-      // GPU first, CPU if WebGL is missing or fails during warm-up.
-      for (const backend of ['webgl', 'cpu']) {
+      const nav = navigator as Navigator & { deviceMemory?: number };
+const lowMemoryMobile =
+  /Android|iPhone|iPad|iPod/i.test(nav.userAgent) ||
+  (nav.deviceMemory !== undefined && nav.deviceMemory <= 4);
+
+const backends = lowMemoryMobile ? ['cpu', 'webgl'] : ['webgl', 'cpu'];
+
+for (const backend of backends) {
         try {
           const human = new HumanCtor(humanConfig(backend, detectorModel));
           await human.load();
@@ -2116,7 +2122,7 @@ export default function FaceRecognitionPanel({
           let canvas: HTMLCanvasElement | null = null;
 
           try {
-            ({ canvas } = await loadImageCanvas(url, 960, signal));
+            ({ canvas } = await loadImageCanvas(url, 640, signal));
             const faces = await withTimeout(serialDetect(human, canvas, true), DETECT_TIMEOUT_MS);
             if (faces.length) {
               raw.push([...faces].sort((a, b) => b.area - a.area)[0].embedding);
