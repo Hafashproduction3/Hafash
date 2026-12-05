@@ -24,16 +24,51 @@ import { cn } from "@/lib/utils";
 // Change this if your public portfolio lives on another path.
 const PORTFOLIO_PATH = "/";
 
-type Photo = { key: string; thumbKey: string; caption: string };
+type Photo = { key: string; thumbKey: string; caption: string; w?: number; h?: number };
 
 const isVideoKey = (k: string) => /\.(mp4|webm|ogg|mov|m4v)$/i.test(k);
 const nowIso = () => new Date().toISOString();
 const norm = (p: any): Photo =>
   typeof p === "string"
     ? { key: p, thumbKey: "", caption: "General" }
-    : { key: p?.key || "", thumbKey: p?.thumbKey || "", caption: p?.caption || "General" };
+    : { key: p?.key || "", thumbKey: p?.thumbKey || "", caption: p?.caption || "General", ...(p?.w ? { w: p.w, h: p.h } : {}) };
 const sortAlbums = (a: any, b: any) =>
   (a.order ?? 1e9) - (b.order ?? 1e9) || String(a.createdAt || "").localeCompare(String(b.createdAt || ""));
+
+// Optimised copies only: the original is never stored or shown.
+// WebP at 85% looks the same as the original on phones and big screens at a fraction of the size.
+// If your upload API rejects image/webp, set USE_WEBP to false (JPEG is used instead).
+const USE_WEBP = true;
+
+async function makeVariant(file: File, maxSide: number, quality: number): Promise<{ blob: Blob; w: number; h: number }> {
+  try {
+    const bmp = await createImageBitmap(file, { imageOrientation: "from-image" } as ImageBitmapOptions);
+    const scale = Math.min(1, maxSide / Math.max(bmp.width, bmp.height));
+    const w = Math.max(1, Math.round(bmp.width * scale));
+    const h = Math.max(1, Math.round(bmp.height * scale));
+    const canvas = document.createElement("canvas");
+    canvas.width = w;
+    canvas.height = h;
+    const ctx = canvas.getContext("2d");
+    if (!ctx) throw new Error("Canvas unavailable");
+    ctx.imageSmoothingQuality = "high";
+    ctx.drawImage(bmp, 0, 0, w, h);
+    bmp.close();
+    const toBlob = (type: string) => new Promise<Blob | null>((res) => canvas.toBlob(res, type, quality));
+    let blob = USE_WEBP ? await toBlob("image/webp") : null;
+    if (!blob || blob.type !== "image/webp") blob = await toBlob("image/jpeg");
+    canvas.width = 0;
+    if (!blob) throw new Error("Could not compress image");
+    return { blob, w, h };
+  } catch {
+    // e.g. HEIC files: let the library handle them
+    const blob = await imageCompression(file, { maxWidthOrHeight: maxSide, maxSizeMB: 8, initialQuality: quality, fileType: "image/jpeg", useWebWorker: true });
+    return { blob, w: 0, h: 0 };
+  }
+}
+
+const extOf = (b: Blob) => (b.type === "image/webp" ? "webp" : "jpg");
+const baseOf = (n: string) => n.replace(/\.[^.]+$/, "") || "photo";
 
 const DEFAULTS = {
   ownerName: "Hamza Khan",
@@ -183,8 +218,8 @@ export default function AdminPortfolioManager() {
     if (!file || !user) return;
     setUploadingMedia(kind);
     try {
-      const small = await imageCompression(file, { maxSizeMB: 0.9, maxWidthOrHeight: 2200, useWebWorker: true, fileType: "image/jpeg" });
-      const r = await requestUploadUrl({ userId: user.uid, galleryId: "portfolio", fileName: file.name, contentType: small.type, fileSize: small.size });
+      const { blob: small } = await makeVariant(file, 2200, 0.85);
+      const r = await requestUploadUrl({ userId: user.uid, galleryId: "portfolio", fileName: `${baseOf(file.name)}.${extOf(small)}`, contentType: small.type, fileSize: small.size });
       if (!r.success || !r.uploadUrl || !r.key) throw new Error(r.error || "Upload URL failed");
       const put = await fetch(r.uploadUrl, { method: "PUT", body: small, headers: { "Content-Type": small.type } });
       if (!put.ok) throw new Error(`Upload failed (${put.status})`);
@@ -259,12 +294,6 @@ export default function AdminPortfolioManager() {
   const writePhotos = (next: Photo[]) => patchAlbum(album!.id, { photos: next });
 
   const uploadOne = async (file: File, caption: string): Promise<Photo> => {
-    let main: Blob = file;
-    let thumb: Blob | null = null;
-    if (file.type.startsWith("image/")) {
-      try { main = await imageCompression(file, { maxSizeMB: 0.9, maxWidthOrHeight: 2000, useWebWorker: true, fileType: "image/jpeg" }); } catch {}
-      try { thumb = await imageCompression(file, { maxSizeMB: 0.12, maxWidthOrHeight: 640, useWebWorker: true, fileType: "image/jpeg" }); } catch {}
-    }
     const up = async (blob: Blob, name: string) => {
       const type = blob.type || file.type || "application/octet-stream";
       const r = await requestUploadUrl({ userId: user!.uid, galleryId: "portfolio", fileName: name, contentType: type, fileSize: blob.size });
@@ -273,10 +302,19 @@ export default function AdminPortfolioManager() {
       if (!put.ok) throw new Error(`Upload failed (${put.status})`);
       return r.key as string;
     };
-    const key = await up(main, file.name);
+
+    // Videos are uploaded as they are (keep them short).
+    if (file.type.startsWith("video/")) {
+      return { key: await up(file, file.name), thumbKey: "", caption };
+    }
+
+    const preview = await makeVariant(file, 1600, 0.85); // shown full screen
+    const thumb = await makeVariant(file, 800, 0.82);    // shown in grids and cards
+    const base = baseOf(file.name);
+    const key = await up(preview.blob, `${base}.${extOf(preview.blob)}`);
     let thumbKey = "";
-    if (thumb) { try { thumbKey = await up(thumb, `thumb-${file.name}`); } catch {} }
-    return { key, thumbKey, caption };
+    try { thumbKey = await up(thumb.blob, `thumb-${base}.${extOf(thumb.blob)}`); } catch {}
+    return { key, thumbKey, caption, ...(preview.w ? { w: preview.w, h: preview.h } : {}) };
   };
 
   const handleFiles = async (list: FileList | File[]) => {
@@ -549,7 +587,7 @@ export default function AdminPortfolioManager() {
                       <>
                         <UploadCloud className="mb-2 h-7 w-7 text-primary" />
                         <p className="text-sm font-bold text-white">Drop photos and videos here, or click to choose</p>
-                        <p className="mt-1 text-[11px] text-muted-foreground">Pictures are resized and a small preview is made for fast loading.</p>
+                        <p className="mt-1 text-[11px] text-muted-foreground">Pictures are optimised (WebP) and a small preview is made. The original is not kept.</p>
                       </>
                     )}
                   </div>

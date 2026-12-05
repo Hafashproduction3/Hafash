@@ -19,7 +19,11 @@ const fontCss = `
 .hp-sans { font-family: 'Jost', system-ui, sans-serif; }
 `;
 
-type PhotoItem = { url: string; thumb: string };
+type PhotoItem = { url: string; thumb: string; w?: number; h?: number };
+
+// Albums follow the order set in the admin panel; hidden albums are skipped.
+const sortAlbums = (a: any, b: any) =>
+  (a.order ?? 1e9) - (b.order ?? 1e9) || String(a.createdAt || "").localeCompare(String(b.createdAt || ""));
 
 const GRAIN = `url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='160' height='160'><filter id='n'><feTurbulence type='fractalNoise' baseFrequency='.9' numOctaves='2' stitchTiles='stitch'/></filter><rect width='100%' height='100%' filter='url(%23n)' opacity='.6'/></svg>")`;
 
@@ -103,6 +107,25 @@ export default function HafashMasterPortfolio() {
   const albumsQuery = useMemo(() => (firestore ? query(collection(firestore, "portfolio_albums")) : null), [firestore]);
   const { data: albums } = useCollection(albumsQuery);
 
+  // Hero / portrait are saved as storage keys (links expire), so fresh links are made here.
+  const [freshHero, setFreshHero] = useState("");
+  const [freshAbout, setFreshAbout] = useState("");
+  useEffect(() => {
+    const hk = basicData?.heroImageKey as string | undefined;
+    const ak = basicData?.aboutImageKey as string | undefined;
+    const keys = [hk, ak].filter(Boolean) as string[];
+    if (!keys.length) { setFreshHero(""); setFreshAbout(""); return; }
+    let cancelled = false;
+    refreshPhotoUrls(keys)
+      .then((r) => {
+        if (cancelled || !r.success) return;
+        setFreshHero(hk ? r.urls[hk] || "" : "");
+        setFreshAbout(ak ? r.urls[ak] || "" : "");
+      })
+      .catch(() => {});
+    return () => { cancelled = true; };
+  }, [basicData?.heroImageKey, basicData?.aboutImageKey]); // eslint-disable-line react-hooks/exhaustive-deps
+
   useEffect(() => { setMounted(true); }, []);
 
   useEffect(() => {
@@ -130,11 +153,13 @@ export default function HafashMasterPortfolio() {
       setLoadingPhotos(true);
       try {
         const updated = await Promise.all(
-          albums.map(async (album: any) => {
+          [...albums].filter((a: any) => a.hidden !== true).sort(sortAlbums).map(async (album: any) => {
             const photoItems = Array.isArray(album.photos) ? album.photos : [];
             if (photoItems.length === 0) return { ...album, displayItems: [] };
             const first = photoItems[0];
-            const key = typeof first === "string" ? first : first.key || "";
+            // Cards are small, so the small preview is enough.
+            const coverPhoto = photoItems.find((p: any) => (typeof p === "string" ? p : p.key) === album.coverKey) ?? first;
+            const key = typeof coverPhoto === "string" ? coverPhoto : coverPhoto.thumbKey || coverPhoto.key || "";
             if (!key) return { ...album, displayItems: [] };
             try {
               const res = await refreshPhotoUrls([key]);
@@ -173,7 +198,19 @@ export default function HafashMasterPortfolio() {
         const thumbKeys = photoItems.map((p: any) => (typeof p === "string" ? "" : p.thumbKey || ""));
         const validKeys = Array.from(new Set([...keys, ...thumbKeys].filter((k: string) => k.length > 0))) as string[];
 
-        const res = await refreshPhotoUrls(validKeys);
+        // refreshPhotoUrls accepts at most 300 keys per call, so big albums are split.
+        const urls: Record<string, string> = {};
+        const chunks: string[][] = [];
+        for (let i = 0; i < validKeys.length; i += 250) chunks.push(validKeys.slice(i, i + 250));
+        await Promise.all(
+          chunks.map(async (c) => {
+            try {
+              const r = await refreshPhotoUrls(c);
+              if (r?.success && r.urls) Object.assign(urls, r.urls);
+            } catch (e) { console.error(e); }
+          })
+        );
+        const res = { success: Object.keys(urls).length > 0, urls };
         if (res?.success && res?.urls) {
           const displayItems = photoItems.map((p: any, idx: number) => {
             const key = typeof p === "string" ? p : p.key || "";
@@ -181,6 +218,8 @@ export default function HafashMasterPortfolio() {
             const caption = typeof p === "string" ? "General" : p.caption || "General";
             return {
               key, albumId: activeAlbum, index: idx, caption,
+              w: typeof p === "string" ? 0 : p.w || 0,
+              h: typeof p === "string" ? 0 : p.h || 0,
               url: res.urls[key] || "",
               thumbUrl: thumbKey ? res.urls[thumbKey] || res.urls[key] : res.urls[key],
             };
@@ -194,13 +233,19 @@ export default function HafashMasterPortfolio() {
     return () => { cancelled = true; };
   }, [activeAlbum, albumsWithPhotos]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  const heroImage = basicData?.heroImage || "https://images.unsplash.com/photo-1519741497674-611481863552?q=80&w=2070";
-  const aboutImage = basicData?.aboutImage || "https://images.unsplash.com/photo-1537633552985-df8429e8048b?q=80&w=1000";
+  const heroImage = freshHero || basicData?.heroImage || "https://images.unsplash.com/photo-1519741497674-611481863552?q=80&w=2070";
+  const aboutImage = freshAbout || basicData?.aboutImage || "https://images.unsplash.com/photo-1537633552985-df8429e8048b?q=80&w=1000";
   const bioText = basicData?.bioText || "I don't just take pictures; I curate timeless memories.";
   const whatsapp = basicData?.whatsapp || "923001234567";
   const yearsExperience = basicData?.yearsExperience || "5+";
   const totalWeddings = basicData?.totalWeddings || "200+";
   const projectsCompleted = basicData?.happyClients || "100%";
+  const ownerName = basicData?.ownerName || "Hamza Khan";
+  const aboutText =
+    basicData?.aboutText ||
+    "I photograph weddings and celebrations with one goal: that years from now you open the album and feel the day again. Quiet moments, loud laughter and everything in between, kept exactly as it happened.";
+  const contactEmail = basicData?.email || "info@hafash.pk";
+  const instagramUrl = basicData?.instagram || "";
 
   const currentAlbum = albumsWithPhotos.find((a: any) => a.id === activeAlbum);
 
@@ -217,7 +262,7 @@ export default function HafashMasterPortfolio() {
 
     (async () => {
       const perAlbum = Math.max(4, Math.ceil(40 / albums.length));
-      const lists = albums.map((album: any) => {
+      const lists = albums.filter((a: any) => a.hidden !== true).map((album: any) => {
         const items = (Array.isArray(album.photos) ? album.photos : [])
           .map((p: any) => (typeof p === "string" ? { key: p, thumbKey: "" } : { key: p.key || "", thumbKey: p.thumbKey || "" }))
           .filter((p: any) => p.key && !/\.(mp4|webm|ogg|mov|m4v)$/i.test(p.key));
@@ -284,7 +329,7 @@ export default function HafashMasterPortfolio() {
         if (mediaFilter === "photos") return !isVideo(u);
         return true;
       })
-      .map((i: any) => ({ url: i.url as string, thumb: (i.thumbUrl || i.url) as string }));
+      .map((i: any) => ({ url: i.url as string, thumb: (i.thumbUrl || i.url) as string, w: i.w || 0, h: i.h || 0 }));
   }, [activeAlbum, activeGroup, albumPhotos, mediaFilter, isVideo]);
 
   const currentGroups = useMemo((): string[] => {
@@ -393,6 +438,15 @@ export default function HafashMasterPortfolio() {
   }, [visiblePhotos.length]);
 
   const selectedImage = lightboxIndex !== null ? visiblePhotos[lightboxIndex]?.url ?? null : null;
+
+  // Warm up the next pictures so the lightbox changes instantly.
+  useEffect(() => {
+    if (lightboxIndex === null || visiblePhotos.length === 0) return;
+    [1, -1, 2].forEach((d) => {
+      const it = visiblePhotos[(lightboxIndex + d + visiblePhotos.length) % visiblePhotos.length];
+      if (it && !isVideo(it.url)) { const im = new window.Image(); im.src = it.url; }
+    });
+  }, [lightboxIndex, visiblePhotos, isVideo]);
 
   useEffect(() => {
     if (lightboxIndex === null) return;
@@ -539,7 +593,7 @@ export default function HafashMasterPortfolio() {
                     <span className="h-px w-12 bg-[#d8b46a]" /> Wedding and event photographer
                   </p>
                   <h1 className="hp-serif text-[4.2rem] font-semibold leading-[0.92] drop-shadow-[0_10px_40px_rgba(0,0,0,0.6)] sm:text-8xl lg:text-[9.5rem]">
-                    Hamza Khan
+                    {ownerName}
                   </h1>
                   <p className="hp-serif mt-7 max-w-xl text-xl italic leading-relaxed text-[#f3e9d8]/80 md:text-3xl">{bioText}</p>
                   <div className="mt-10 flex flex-col gap-4 sm:flex-row">
@@ -735,13 +789,14 @@ export default function HafashMasterPortfolio() {
                           </div>
                         </div>
                       ) : (
-                        <img src={media.thumb} alt="Portfolio photo" loading="lazy" decoding="async"
+                        <img src={media.thumb} alt="Portfolio photo" loading={index < 8 ? "eager" : "lazy"} decoding="async"
+                          style={media.w && media.h ? { aspectRatio: `${media.w} / ${media.h}` } : undefined}
                           onError={(e) => {
                             const el = e.currentTarget;
                             if (el.src !== media.url) el.src = media.url;
                             else el.closest("button")!.style.display = "none";
                           }}
-                          className="block h-auto w-full transition-transform duration-[1.2s] ease-out group-hover:scale-[1.04]" />
+                          className="block h-auto w-full object-cover transition-transform duration-[1.2s] ease-out group-hover:scale-[1.04]" />
                       )}
                       <span className="pointer-events-none absolute inset-0 bg-gradient-to-t from-[#12080d]/50 to-transparent opacity-0 transition-opacity duration-500 group-hover:opacity-100" />
                     </button>
@@ -785,12 +840,12 @@ export default function HafashMasterPortfolio() {
           <div className="mx-auto grid max-w-5xl items-center gap-12 md:grid-cols-[0.8fr_1.2fr] md:gap-20">
             <div className="relative mx-auto w-full max-w-[320px]">
               <div className="absolute -inset-3 rounded-[2rem] border border-[#d8b46a]/25" />
-              <img src={aboutImage} alt="Hamza Khan" className="relative aspect-[4/5] w-full rounded-[1.6rem] object-cover" loading="lazy" />
+              <img src={aboutImage} alt={ownerName} className="relative aspect-[4/5] w-full rounded-[1.6rem] object-cover" loading="lazy" />
             </div>
             <div>
               <h2 className="hp-serif text-5xl font-semibold md:text-6xl">The person behind the camera</h2>
-              <p className="mt-6 max-w-xl text-lg leading-relaxed text-[#f3e9d8]/65">
-                I photograph weddings and celebrations with one goal: that years from now you open the album and feel the day again. Quiet moments, loud laughter and everything in between, kept exactly as it happened.
+              <p className="mt-6 max-w-xl whitespace-pre-line text-lg leading-relaxed text-[#f3e9d8]/65">
+                {aboutText}
               </p>
             </div>
           </div>
@@ -808,11 +863,18 @@ export default function HafashMasterPortfolio() {
                   <Phone className="mr-2 h-5 w-5" /> Message on WhatsApp
                 </Button>
               </a>
-              <a href="mailto:info@hafash.pk">
+              <a href={`mailto:${contactEmail}`}>
                 <Button variant="outline" className="h-14 rounded-full border-[#f3e9d8]/25 bg-transparent px-9 font-medium text-[#f3e9d8] hover:bg-[#f3e9d8]/10">
                   <Mail className="mr-2 h-5 w-5" /> Send an email
                 </Button>
               </a>
+              {instagramUrl && (
+                <a href={instagramUrl} target="_blank" rel="noopener noreferrer">
+                  <Button variant="outline" className="h-14 rounded-full border-[#f3e9d8]/25 bg-transparent px-9 font-medium text-[#f3e9d8] hover:bg-[#f3e9d8]/10">
+                    <Camera className="mr-2 h-5 w-5" /> Instagram
+                  </Button>
+                </a>
+              )}
             </div>
           </div>
         </section>
