@@ -779,29 +779,19 @@ export default function GalleryUploadPage() {
     const tracker = new Set(uploadedNames);
 
     const filesToUpload = files.filter(
-      f =>
-        f.status !== "completed" &&
-        !alreadyUploaded.has(f.name) &&
-        f.status !== 'cancelled'
+      (f) => f.status !== "completed" && !alreadyUploaded.has(f.name) && f.status !== 'cancelled'
     );
 
-    setFiles(prev => prev.map(f =>
-      alreadyUploaded.has(f.name) && f.status !== 'completed'
-        ? {
-            ...f,
-            status: 'completed',
-            progress: 100,
-            currentStep: 'Already Uploaded'
-          }
-        : f
-    ));
+    setFiles((prev) =>
+      prev.map((f) =>
+        alreadyUploaded.has(f.name) && f.status !== "completed"
+          ? { ...f, status: "completed", progress: 100, currentStep: "Already Uploaded" }
+          : f
+      )
+    );
 
     if (filesToUpload.length === 0) {
-      toast({
-        title: "✅ All Done",
-        description: "All photos uploaded."
-      });
-
+      toast({ title: "✅ All Done", description: "All photos uploaded." });
       setIsUploading(false);
       setIsDone(true);
       return;
@@ -809,7 +799,6 @@ export default function GalleryUploadPage() {
 
     let currentIndex = 0;
 
-    // Bulk Firestore photo document creation.
     const batchQueue: Array<{
       item: FileItem;
       originalKey: string;
@@ -822,19 +811,14 @@ export default function GalleryUploadPage() {
 
     const processBatch = async (batch: typeof batchQueue) => {
       if (batch.length === 0) return;
-
       try {
-        const photos = batch.map(b => ({
+        const photos = batch.map((b) => ({
           id: b.item.id,
           key: b.originalKey,
           thumbKey: b.thumbKey,
           originalKey: b.originalKey,
           originalReady: true,
-          file: {
-            name: b.file.name,
-            size: b.file.size,
-            type: b.file.type
-          },
+          file: { name: b.file.name, size: b.file.size, type: b.file.type },
         }));
 
         const result = await completeUploadBatch({
@@ -843,18 +827,15 @@ export default function GalleryUploadPage() {
           photos,
         });
 
-        if (!result.success) {
-          throw new Error(result.error);
-        }
+        if (!result.success) throw new Error(result.error);
 
         for (const b of batch) {
           updateFileStatus(b.item.id, {
-            status: 'completed',
+            status: "completed",
             progress: 100,
-            currentStep: '✅ Uploaded',
-            originalReady: true
+            currentStep: "✅ Uploaded",
+            originalReady: true,
           });
-
           tracker.add(b.item.name);
           removePendingFile(id, b.item.id).catch(() => {});
         }
@@ -863,183 +844,80 @@ export default function GalleryUploadPage() {
         saveProgress(tracker);
       } catch (err: any) {
         for (const b of batch) {
-          updateFileStatus(b.item.id, {
-            status: 'error',
-            error: err.message,
-            currentStep: 'Failed'
-          });
+          updateFileStatus(b.item.id, { status: "error", error: err.message, currentStep: "Failed" });
         }
-
         throw err;
       }
     };
 
-    const uploadSingleFile = async (
-      item: FileItem,
-      attempt = 1
-    ) => {
+    const uploadSingleFile = async (item: FileItem, attempt = 1) => {
       if (pauseRef.current) {
-        updateFileStatus(item.id, {
-          status: 'paused',
-          currentStep: 'Paused'
-        });
+        updateFileStatus(item.id, { status: "paused", currentStep: "Paused" });
         return;
       }
 
       if (cancelRef.current) {
-        updateFileStatus(item.id, {
-          status: 'cancelled',
-          currentStep: 'Cancelled'
-        });
+        updateFileStatus(item.id, { status: "cancelled", currentStep: "Cancelled" });
         return;
       }
 
       try {
-        updateFileStatus(item.id, {
-          status: 'compressing',
-          currentStep: 'Preparing original...',
-        });
+        updateFileStatus(item.id, { status: "compressing", currentStep: "Preparing original..." });
 
-        /*
-         * Generate thumbnail immediately, in parallel with original upload.
-         */
         const thumbnailPromise: Promise<File | null> = item.thumbFile
           ? Promise.resolve(item.thumbFile)
-          : item.file.type.startsWith('image/')
-            ? generateThumbnail(item.file)
-            : Promise.resolve(null);
+          : item.file.type.startsWith("image/")
+          ? generateThumbnail(item.file)
+          : Promise.resolve(null);
 
-        /*
-         * Face recognition will use this same thumbnail.
-         * It is assigned before batchQueue.push because Promise.all waits
-         * for thumbnailUploadPromise below.
-         */
         let faceFile: File | null = null;
 
-        /*
-         * Thumbnail upload runs independently from original upload.
-         * The generated thumbnail is also retained for face indexing.
-         */
         const thumbnailUploadPromise = (async (): Promise<string | undefined> => {
           try {
             const thumbFile = await thumbnailPromise;
-
             if (!thumbFile) return undefined;
-
-            if (cancelRef.current || pauseRef.current) {
-              return undefined;
-            }
+            if (cancelRef.current || pauseRef.current) return undefined;
 
             faceFile = thumbFile;
 
-            setFiles(prev => prev.map(f =>
-              f.id === item.id
-                ? {
-                    ...f,
-                    thumbFile,
-                    thumbSize: thumbFile.size,
-                  }
-                : f
-            ));
+            setFiles((prev) =>
+              prev.map((f) => f.id === item.id ? { ...f, thumbFile, thumbSize: thumbFile.size } : f)
+            );
 
             const result = await serverActionLimiter.run(() =>
               requestUploadUrls({
                 userId: user!.uid,
                 galleryId: id,
-                files: [{
-                  id: 'thumbnail',
-                  fileName: `thumb_${item.name}`,
-                  contentType: 'image/jpeg',
-                  fileSize: thumbFile.size,
-                }],
+                files: [{ id: "thumbnail", fileName: `thumb_${item.name}`, contentType: "image/jpeg", fileSize: thumbFile.size }],
               })
             );
 
-            if (!result.success) {
-              console.warn(
-                '[THUMBNAIL] Could not authorize thumbnail upload:',
-                item.name
-              );
-              return undefined;
-            }
+            if (!result.success) return undefined;
 
-            const thumbResult = result.results.find(
-              r => r.id === 'thumbnail'
-            );
+            const thumbResult = result.results.find((r) => r.id === "thumbnail");
+            if (!thumbResult || !thumbResult.success) return undefined;
+            if (cancelRef.current || pauseRef.current) return undefined;
 
-            if (!thumbResult || !thumbResult.success) {
-              console.warn(
-                '[THUMBNAIL] Thumbnail upload authorization failed:',
-                item.name
-              );
-              return undefined;
-            }
-
-            if (cancelRef.current || pauseRef.current) {
-              return undefined;
-            }
-
-            const thumbSuccess = thumbResult as {
-              uploadUrl: string;
-              key: string;
-            };
-
-            await uploadToR2(
-              thumbSuccess.uploadUrl,
-              thumbFile
-            );
-
+            const thumbSuccess = thumbResult as { uploadUrl: string; key: string };
+            await uploadToR2(thumbSuccess.uploadUrl, thumbFile);
             return thumbSuccess.key;
           } catch (error) {
-            console.warn(
-              '[THUMBNAIL] Thumbnail upload failed:',
-              item.name,
-              error
-            );
-
-            // Thumbnail failure must not fail original photo upload.
+            console.warn("[THUMBNAIL] Upload failed:", item.name, error);
             return undefined;
           }
         })();
 
         const fileToUpload = await generateCompressedOriginal(item.file);
 
-        setFiles(prev => prev.map(f =>
-          f.id === item.id
-            ? {
-                ...f,
-                originalFile: fileToUpload,
-                originalSize: fileToUpload.size,
-              }
-            : f
-        ));
+        setFiles((prev) =>
+          prev.map((f) => f.id === item.id ? { ...f, originalFile: fileToUpload, originalSize: fileToUpload.size } : f)
+        );
 
-        if (pauseRef.current) {
-          updateFileStatus(item.id, {
-            status: 'paused',
-            currentStep: 'Paused',
-          });
-          return;
-        }
+        if (pauseRef.current) { updateFileStatus(item.id, { status: "paused", currentStep: "Paused" }); return; }
+        if (cancelRef.current) { updateFileStatus(item.id, { status: "cancelled", currentStep: "Cancelled" }); return; }
 
-        if (cancelRef.current) {
-          updateFileStatus(item.id, {
-            status: 'cancelled',
-            currentStep: 'Cancelled',
-          });
-          return;
-        }
+        updateFileStatus(item.id, { status: "uploading", currentStep: "Uploading original...", progress: 0 });
 
-        updateFileStatus(item.id, {
-          status: 'uploading',
-          currentStep: 'Uploading original...',
-          progress: 0,
-        });
-
-        /*
-         * Original upload begins independently.
-         * Multipart is retained only for files above 1 GiB.
-         */
         const originalUploadPromise = (async (): Promise<string> => {
           if (fileToUpload.size > MULTIPART_THRESHOLD) {
             return uploadMultipartToR2({
@@ -1048,10 +926,7 @@ export default function GalleryUploadPage() {
               fileName: item.name,
               file: fileToUpload,
               onProgress: (loaded, total) => {
-                const progress = total > 0
-                  ? Math.round((loaded / total) * 100)
-                  : 0;
-
+                const progress = total > 0 ? Math.round((loaded / total) * 100) : 0;
                 updateFileStatus(item.id, { progress });
               },
             });
@@ -1061,51 +936,21 @@ export default function GalleryUploadPage() {
             requestUploadUrls({
               userId: user!.uid,
               galleryId: id,
-              files: [{
-                id: 'original',
-                fileName: `original_${item.name}`,
-                contentType: fileToUpload.type || 'application/octet-stream',
-                fileSize: fileToUpload.size,
-              }],
+              files: [{ id: "original", fileName: `original_${item.name}`, contentType: fileToUpload.type || "application/octet-stream", fileSize: fileToUpload.size }],
             })
           );
 
-          if (!result.success) {
-            throw new Error(
-              ('error' in result && result.error) ||
-              'Failed to authorize original upload.'
-            );
-          }
+          if (!result.success) throw new Error(("error" in result && result.error) || "Failed to authorize original upload.");
 
-          const originalResult = result.results.find(
-            r => r.id === 'original'
-          );
+          const originalResult = result.results.find((r) => r.id === "original");
+          if (!originalResult || !originalResult.success) throw new Error("Failed to authorize original photo upload.");
 
-          if (!originalResult || !originalResult.success) {
-            throw new Error(
-              (originalResult &&
-                'error' in originalResult &&
-                originalResult.error) ||
-              'Failed to authorize original photo upload.'
-            );
-          }
+          const originalSuccess = originalResult as { uploadUrl: string; key: string };
 
-          const originalSuccess = originalResult as {
-            uploadUrl: string;
-            key: string;
-          };
-
-          await uploadToR2(
-            originalSuccess.uploadUrl,
-            fileToUpload,
-            (loaded, total) => {
-              const progress = total > 0
-                ? Math.round((loaded / total) * 100)
-                : 0;
-
-              updateFileStatus(item.id, { progress });
-            }
-          );
+          await uploadToR2(originalSuccess.uploadUrl, fileToUpload, (loaded, total) => {
+            const progress = total > 0 ? Math.round((loaded / total) * 100) : 0;
+            updateFileStatus(item.id, { progress });
+          });
 
           return originalSuccess.key;
         })();
@@ -1113,10 +958,6 @@ export default function GalleryUploadPage() {
         let originalKey: string | undefined;
         let thumbKey: string | undefined;
 
-        /*
-         * Wait for both tasks before finalizing the gallery record.
-         * Thumbnail failure is handled internally and returns undefined.
-         */
         const [uploadedOriginalKey, uploadedThumbKey] = await Promise.all([
           originalUploadPromise,
           thumbnailUploadPromise,
@@ -1125,120 +966,52 @@ export default function GalleryUploadPage() {
         originalKey = uploadedOriginalKey;
         thumbKey = uploadedThumbKey;
 
-        if (!originalKey) {
-          throw new Error('Original upload did not return a storage key.');
-        }
+        if (!originalKey) throw new Error("Original upload did not return a storage key.");
 
-        if (cancelRef.current) {
-          updateFileStatus(item.id, {
-            status: 'cancelled',
-            currentStep: 'Cancelled',
-            progress: 0,
-          });
-          return;
-        }
+        if (cancelRef.current) { updateFileStatus(item.id, { status: "cancelled", currentStep: "Cancelled", progress: 0 }); return; }
+        if (pauseRef.current) { updateFileStatus(item.id, { status: "paused", currentStep: "Paused" }); return; }
 
-        if (pauseRef.current) {
-          updateFileStatus(item.id, {
-            status: 'paused',
-            currentStep: 'Paused',
-          });
-          return;
-        }
+        updateFileStatus(item.id, { status: "syncing", currentStep: "Saving photo to gallery..." });
 
-        updateFileStatus(item.id, {
-          status: 'syncing',
-          currentStep: 'Saving photo to gallery...',
-        });
-
-        // Add uploaded photo to Firestore batch.
-        batchQueue.push({
-          item,
-          originalKey,
-          thumbKey,
-          file: fileToUpload,
-          faceFile,
-        });
+        batchQueue.push({ item, originalKey, thumbKey, file: fileToUpload, faceFile });
 
         if (batchQueue.length >= BATCH_SIZE) {
           await processBatch(batchQueue.splice(0, BATCH_SIZE));
         }
 
-        updateFileStatus(item.id, {
-          status: "syncing",
-          currentStep: "Saved to batch",
-        });
+        updateFileStatus(item.id, { status: "syncing", currentStep: "Saved to batch" });
 
         consecutiveFailuresRef.current = 0;
-
         tracker.add(item.name);
         setUploadedNames(new Set(tracker));
         saveProgress(tracker);
 
-        if (id) {
-          removePendingFile(id, item.id).catch(() => {});
-        }
+        if (id) removePendingFile(id, item.id).catch(() => {});
       } catch (err: unknown) {
-        if (cancelRef.current) {
-          updateFileStatus(item.id, {
-            status: 'cancelled',
-            currentStep: 'Cancelled',
-          });
-          return;
-        }
+        if (cancelRef.current) { updateFileStatus(item.id, { status: "cancelled", currentStep: "Cancelled" }); return; }
+        if (pauseRef.current) { updateFileStatus(item.id, { status: "paused", currentStep: "Paused" }); return; }
 
-        if (pauseRef.current) {
-          updateFileStatus(item.id, {
-            status: 'paused',
-            currentStep: 'Paused',
-          });
-          return;
-        }
-
-        const message = err instanceof Error
-          ? err.message
-          : 'Upload failed.';
+        const message = err instanceof Error ? err.message : "Upload failed.";
 
         if (attempt < MAX_RETRIES) {
-          updateFileStatus(item.id, {
-            status: 'queued',
-            currentStep: `Retry ${attempt + 1}/${MAX_RETRIES}...`,
-            error: message,
-          });
-
-          await new Promise(resolve => setTimeout(resolve, 1500));
-
+          updateFileStatus(item.id, { status: "queued", currentStep: `Retry ${attempt + 1}/${MAX_RETRIES}...`, error: message });
+          await new Promise((resolve) => setTimeout(resolve, 1500));
           if (pauseRef.current || cancelRef.current) {
-            updateFileStatus(item.id, {
-              status: pauseRef.current ? 'paused' : 'cancelled',
-              currentStep: pauseRef.current ? 'Paused' : 'Cancelled',
-            });
+            updateFileStatus(item.id, { status: pauseRef.current ? "paused" : "cancelled", currentStep: pauseRef.current ? "Paused" : "Cancelled" });
             return;
           }
-
           return uploadSingleFile(item, attempt + 1);
         }
 
-        updateFileStatus(item.id, {
-          status: "error",
-          error: message,
-          currentStep: "Failed",
-          retryCount: attempt,
-        });
-
+        updateFileStatus(item.id, { status: "error", error: message, currentStep: "Failed", retryCount: attempt });
         consecutiveFailuresRef.current++;
 
-        if (
-          consecutiveFailuresRef.current >= CIRCUIT_THRESHOLD &&
-          !pauseRef.current &&
-          !cancelRef.current
-        ) {
+        if (consecutiveFailuresRef.current >= CIRCUIT_THRESHOLD && !pauseRef.current && !cancelRef.current) {
           pauseRef.current = true;
           setIsPaused(true);
-
           toast({
-            variant: 'destructive',
-            title: '⚠️ Upload auto-paused',
+            variant: "destructive",
+            title: "⚠️ Upload auto-paused",
             description: `${CIRCUIT_THRESHOLD} consecutive failures. Check internet & click Resume.`,
           });
         }
@@ -1248,23 +1021,15 @@ export default function GalleryUploadPage() {
     const worker = async () => {
       while (true) {
         if (pauseRef.current || cancelRef.current) return;
-
         const idx = currentIndex++;
-
         if (idx >= filesToUpload.length) return;
-
         await uploadSingleFile(filesToUpload[idx]);
       }
     };
 
-    const workers = Array.from(
-      { length: Math.min(PARALLEL_LIMIT, filesToUpload.length) },
-      () => worker()
-    );
-
+    const workers = Array.from({ length: Math.min(PARALLEL_LIMIT, filesToUpload.length) }, () => worker());
     await Promise.all(workers);
 
-    // Process remaining items in the final incomplete batch.
     if (batchQueue.length > 0) {
       await processBatch(batchQueue.splice(0, batchQueue.length));
     }
@@ -1273,46 +1038,28 @@ export default function GalleryUploadPage() {
 
     if (pauseRef.current) {
       setIsPaused(true);
-
-      toast({
-        title: "⏸ Paused",
-        description: "Progress safe hai."
-      });
-
+      toast({ title: "⏸ Paused", description: "Progress safe hai." });
       return;
     }
 
     if (cancelRef.current) {
-      toast({
-        title: "Cancelled",
-        description: "Progress saved."
-      });
-
+      toast({ title: "Cancelled", description: "Progress saved." });
       return;
     }
 
-    const remainingErrors = filesToUpload.some(item => {
-      const current = files.find(f => f.id === item.id);
-      return current?.status === 'error';
+    const remainingErrors = filesToUpload.some((item) => {
+      const current = files.find((f) => f.id === item.id);
+      return current?.status === "error";
     });
 
     setIsDone(!remainingErrors);
 
     if (!remainingErrors) {
-      toast({
-        title: "🎉 Upload Complete!",
-        description: `${filesToUpload.length} photos uploaded. Share karein.`,
-      });
-
+      toast({ title: "🎉 Upload Complete!", description: `${filesToUpload.length} photos uploaded. Share karein.` });
       clearResumeState();
-
       if (id) clearPendingFiles(id).catch(() => {});
     } else {
-      toast({
-        title: "Some uploads failed",
-        description: "Failed photos ko Retry button se dobara upload karein.",
-        variant: "destructive",
-      });
+      toast({ title: "Some uploads failed", description: "Failed photos ko Retry button se dobara upload karein.", variant: "destructive" });
     }
   };
 

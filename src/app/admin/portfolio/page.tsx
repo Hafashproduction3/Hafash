@@ -2,10 +2,10 @@
 
 import { useState, useEffect, useRef, useMemo } from "react";
 import { useFirestore, useCollection, useUser, useDoc } from "@/firebase";
-import { collection, query, addDoc, deleteDoc, doc, updateDoc, writeBatch } from "firebase/firestore";
+import { collection, query, addDoc, deleteDoc, doc, updateDoc, writeBatch, setDoc } from "firebase/firestore";
 import {
   Loader2, Trash2, FolderPlus, UploadCloud, X, RefreshCw, Image as ImageIcon, Star, Eye, EyeOff,
-  ChevronUp, ChevronDown, CheckSquare, ExternalLink, Save, User as UserIcon, Layers, Film,
+  ChevronUp, ChevronDown, CheckSquare, ExternalLink, Save, User as UserIcon, Layers, Film, Quote, Plus, Check, Circle,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -21,10 +21,13 @@ import { updatePortfolioData } from "@/app/actions/admin-portfolio";
 import imageCompression from "browser-image-compression";
 import { cn } from "@/lib/utils";
 
+/* Palette (same as the public page): ink #12080d, plum #1d0f17, gold #d8b46a, ivory #f3e9d8, rose #c98a92 */
+
 // Change this if your public portfolio lives on another path.
 const PORTFOLIO_PATH = "/";
 
 type Photo = { key: string; thumbKey: string; caption: string; w?: number; h?: number };
+type Review = { name: string; event: string; text: string };
 
 const isVideoKey = (k: string) => /\.(mp4|webm|ogg|mov|m4v)$/i.test(k);
 const nowIso = () => new Date().toISOString();
@@ -87,22 +90,42 @@ const DEFAULTS = {
 };
 type FormState = typeof DEFAULTS;
 
-const card = "overflow-hidden rounded-3xl border border-white/10 bg-[#111] shadow-2xl";
-const cardHead = "flex items-center justify-between gap-3 border-b border-white/10 bg-[#161616] px-5 py-4";
-const field = "border-white/10 bg-black text-white placeholder:text-white/30 focus-visible:ring-primary/40";
+const fontCss = `
+@import url('https://fonts.googleapis.com/css2?family=Cormorant+Garamond:ital,wght@0,400;0,600;0,700;1,400;1,600&family=Jost:wght@300;400;500;600&display=swap');
+.hp-serif { font-family: 'Cormorant Garamond', Georgia, serif; }
+.hp-sans { font-family: 'Jost', system-ui, sans-serif; }
+.hp-gold-text { background: linear-gradient(120deg,#f1dba3,#d8b46a 45%,#b98b3e); -webkit-background-clip: text; background-clip: text; color: transparent; }
+@keyframes hpIn { from { opacity: 0; transform: translateY(10px); } to { opacity: 1; transform: none; } }
+.hp-in { animation: hpIn .5s cubic-bezier(.2,.7,.2,1) both; }
+@media (prefers-reduced-motion: reduce) { .hp-in { animation: none; } }
+`;
+
+const card = "overflow-hidden rounded-3xl border border-[#d8b46a]/15 bg-gradient-to-b from-[#1d0f17] to-[#160b11] shadow-[0_30px_80px_rgba(0,0,0,0.45)]";
+const cardHead = "flex items-center justify-between gap-3 border-b border-[#d8b46a]/10 bg-[#12080d]/60 px-5 py-4";
+const field = "border-[#d8b46a]/15 bg-[#12080d] text-[#f3e9d8] placeholder:text-[#f3e9d8]/30 focus-visible:border-[#d8b46a]/60 focus-visible:ring-[#d8b46a]/25";
+const gold = "bg-gradient-to-r from-[#e6c987] to-[#c79c4d] text-[#1d0f17] hover:brightness-105";
+const goldOutline = "border-[#d8b46a]/40 bg-transparent text-[#d8b46a] hover:bg-[#d8b46a]/10 hover:text-[#e6c987]";
+const label = "mb-1.5 block text-xs font-medium text-[#f3e9d8]/55";
+const arch = "rounded-b-lg rounded-t-full";
+const h2 = "hp-serif text-2xl font-semibold text-[#f3e9d8]";
 
 export default function AdminPortfolioManager() {
   const firestore = useFirestore();
   const { user } = useUser();
   const { toast } = useToast();
 
-  const [tab, setTab] = useState<"albums" | "profile">("albums");
+  const [tab, setTab] = useState<"albums" | "profile" | "reviews">("albums");
 
   // ── profile
   const dataRef = useMemo(() => (firestore ? doc(firestore, "portfolio_data", "master") : null), [firestore]);
   const { data: basicData } = useDoc(dataRef);
   const initial = useMemo<FormState>(() => ({ ...DEFAULTS, ...(basicData ? pickForm(basicData) : {}) }), [basicData]);
+  const initialReviews = useMemo<Review[]>(
+    () => (Array.isArray(basicData?.testimonials) ? basicData.testimonials.map((t: any) => ({ name: t?.name || "", event: t?.event || "", text: t?.text || "" })) : []),
+    [basicData]
+  );
   const [form, setForm] = useState<FormState>(DEFAULTS);
+  const [reviews, setReviews] = useState<Review[]>([]);
   const [saving, setSaving] = useState(false);
   const [heroPreview, setHeroPreview] = useState("");
   const [aboutPreview, setAboutPreview] = useState("");
@@ -111,7 +134,8 @@ export default function AdminPortfolioManager() {
   const aboutInput = useRef<HTMLInputElement>(null);
 
   useEffect(() => { setForm(initial); }, [initial]);
-  const dirty = JSON.stringify(form) !== JSON.stringify(initial);
+  useEffect(() => { setReviews(initialReviews); }, [initialReviews]);
+  const dirty = JSON.stringify(form) !== JSON.stringify(initial) || JSON.stringify(reviews) !== JSON.stringify(initialReviews);
 
   // ── albums
   const albumsQuery = useMemo(() => (firestore ? query(collection(firestore, "portfolio_albums")) : null), [firestore]);
@@ -194,6 +218,17 @@ export default function AdminPortfolioManager() {
   const totalPhotos = albums.reduce((n, a) => n + (a.photos?.length || 0), 0);
   const hiddenCount = albums.filter((a) => a.hidden === true).length;
 
+  // What a client sees first: is the page ready to be shown?
+  const checks = [
+    { label: "Hero picture", ok: !!(form.heroImageKey || form.heroImage), go: "profile" as const },
+    { label: "Portrait", ok: !!(form.aboutImageKey || form.aboutImage), go: "profile" as const },
+    { label: "Tagline and about text", ok: !!(form.bioText.trim() && form.aboutText.trim()), go: "profile" as const },
+    { label: "WhatsApp number", ok: form.whatsapp.replace(/\D/g, "").length >= 10, go: "profile" as const },
+    { label: "A visible album with photos", ok: albums.some((a) => a.hidden !== true && (a.photos?.length || 0) > 0), go: "albums" as const },
+  ];
+  const readyCount = checks.filter((c) => c.ok).length;
+  const readyPct = Math.round((readyCount / checks.length) * 100);
+
   /* ───────── profile actions ───────── */
   const set = (k: keyof FormState, v: string) => setForm((f) => ({ ...f, [k]: v }));
 
@@ -202,6 +237,11 @@ export default function AdminPortfolioManager() {
     try {
       const res = await updatePortfolioData(form as any);
       if (!res.success) throw new Error(res.error || "Could not save");
+      // reviews are written after the profile so they are never lost
+      if (dataRef) {
+        const clean = reviews.filter((r) => r.text.trim()).map((r) => ({ name: r.name.trim(), event: r.event.trim(), text: r.text.trim() }));
+        await setDoc(dataRef, { testimonials: clean }, { merge: true });
+      }
       // remove replaced hero/about files from storage
       (["heroImageKey", "aboutImageKey"] as const).forEach((k) => {
         if (initial[k] && initial[k] !== form[k]) void deleteGalleryFiles([initial[k]]).catch(() => {});
@@ -211,6 +251,8 @@ export default function AdminPortfolioManager() {
       toast({ variant: "destructive", title: "Save failed", description: e.message });
     } finally { setSaving(false); }
   };
+
+  const discard = () => { setForm(initial); setReviews(initialReviews); };
 
   const uploadMedia = async (e: React.ChangeEvent<HTMLInputElement>, kind: "hero" | "about") => {
     const file = e.target.files?.[0];
@@ -373,107 +415,145 @@ export default function AdminPortfolioManager() {
   const togglePick = (k: string) =>
     setPicked((s) => { const n = new Set(s); n.has(k) ? n.delete(k) : n.add(k); return n; });
 
+  const setReview = (i: number, k: keyof Review, v: string) =>
+    setReviews((list) => list.map((r, idx) => (idx === i ? { ...r, [k]: v } : r)));
+
   /* ───────── render ───────── */
-  if (loading) return <div className="flex justify-center p-16"><Loader2 className="h-8 w-8 animate-spin text-primary" /></div>;
+  if (loading) return <div className="flex justify-center p-16"><Loader2 className="h-8 w-8 animate-spin text-[#d8b46a]" /></div>;
 
   return (
-    <div className="space-y-6 pb-32">
+    <div className="hp-sans relative isolate space-y-8 pb-32 text-[#f3e9d8]">
+      <style jsx global>{fontCss}</style>
+      <div className="pointer-events-none absolute -right-24 -top-24 -z-10 h-96 w-96 rounded-full bg-[#c98a92]/10 blur-[110px]" />
+      <div className="pointer-events-none absolute -left-24 top-1/3 -z-10 h-80 w-80 rounded-full bg-[#d8b46a]/10 blur-[110px]" />
+
       {/* header */}
-      <div className="flex flex-wrap items-end justify-between gap-4">
+      <div className="hp-in flex flex-wrap items-end justify-between gap-4">
         <div>
-          <h1 className="text-3xl font-headline font-bold text-white">Portfolio manager</h1>
-          <p className="mt-1 text-sm text-muted-foreground">Everything on your public portfolio page is controlled from here.</p>
+          <h1 className="hp-serif text-4xl font-semibold md:text-5xl">Portfolio <span className="hp-gold-text italic">manager</span></h1>
+          <p className="mt-2 text-sm text-[#f3e9d8]/55">Everything on your public portfolio page is controlled from here.</p>
         </div>
         <a href={PORTFOLIO_PATH} target="_blank" rel="noreferrer">
-          <Button variant="outline" className="gap-2 rounded-xl border-white/10 bg-[#111] text-white hover:bg-[#1c1c1c]">
+          <Button variant="outline" className={cn("gap-2 rounded-full px-5", goldOutline)}>
             <ExternalLink className="h-4 w-4" /> View live page
           </Button>
         </a>
       </div>
 
-      <div className="grid grid-cols-3 gap-3">
+      {/* readiness */}
+      <div className={cn(card, "hp-in p-5 md:p-6")} style={{ animationDelay: ".05s" }}>
+        <div className="flex flex-col gap-5 md:flex-row md:items-center md:gap-8">
+          <div className="flex items-center gap-5">
+            <div className="relative h-20 w-20 shrink-0">
+              <svg viewBox="0 0 36 36" className="h-20 w-20 -rotate-90">
+                <circle cx="18" cy="18" r="15.5" fill="none" stroke="rgba(216,180,106,0.15)" strokeWidth="2.5" />
+                <circle cx="18" cy="18" r="15.5" fill="none" stroke="#d8b46a" strokeWidth="2.5" strokeLinecap="round"
+                  strokeDasharray={`${(readyPct / 100) * 97.4} 97.4`} className="transition-all duration-700" />
+              </svg>
+              <span className="hp-serif absolute inset-0 flex items-center justify-center text-2xl font-semibold">{readyPct}%</span>
+            </div>
+            <div>
+              <p className="hp-serif text-2xl font-semibold">{readyPct === 100 ? "Ready to show clients" : "Almost ready for clients"}</p>
+              <p className="text-sm text-[#f3e9d8]/55">{readyCount} of {checks.length} steps done</p>
+            </div>
+          </div>
+          <div className="flex flex-1 flex-wrap gap-2 md:justify-end">
+            {checks.map((c) => (
+              <button key={c.label} onClick={() => !c.ok && setTab(c.go)}
+                className={cn("flex items-center gap-2 rounded-full border px-3.5 py-1.5 text-xs font-medium transition",
+                  c.ok ? "border-[#d8b46a]/40 bg-[#d8b46a]/10 text-[#e6c987]" : "border-[#f3e9d8]/15 text-[#f3e9d8]/60 hover:border-[#d8b46a]/50 hover:text-[#f3e9d8]")}>
+                {c.ok ? <Check className="h-3.5 w-3.5" /> : <Circle className="h-3.5 w-3.5" />} {c.label}
+              </button>
+            ))}
+          </div>
+        </div>
+      </div>
+
+      {/* stats */}
+      <div className="hp-in grid grid-cols-3 gap-3" style={{ animationDelay: ".1s" }}>
         {[
           { label: "Albums", value: albums.length, icon: Layers },
           { label: "Photos and videos", value: totalPhotos, icon: ImageIcon },
           { label: "Hidden albums", value: hiddenCount, icon: EyeOff },
-        ].map(({ label, value, icon: Icon }) => (
-          <div key={label} className="flex items-center gap-3 rounded-2xl border border-white/10 bg-[#111] p-4">
-            <span className="flex h-10 w-10 items-center justify-center rounded-xl bg-primary/15 text-primary"><Icon className="h-5 w-5" /></span>
+        ].map(({ label: l, value, icon: Icon }) => (
+          <div key={l} className="flex items-center gap-4 rounded-2xl border border-[#d8b46a]/15 bg-[#1d0f17]/70 p-4 backdrop-blur">
+            <span className="flex h-11 w-11 items-center justify-center rounded-full bg-[#d8b46a]/12 text-[#d8b46a] ring-1 ring-[#d8b46a]/30"><Icon className="h-5 w-5" /></span>
             <div>
-              <p className="font-headline text-2xl font-bold leading-none text-white tabular-nums">{value}</p>
-              <p className="mt-1 text-xs text-muted-foreground">{label}</p>
+              <p className="hp-serif hp-gold-text text-4xl font-semibold leading-none tabular-nums">{value}</p>
+              <p className="mt-1 text-xs text-[#f3e9d8]/55">{l}</p>
             </div>
           </div>
         ))}
       </div>
 
-      <div className="inline-flex rounded-2xl border border-white/10 bg-[#111] p-1">
-        {([["albums", "Albums and photos", Layers], ["profile", "Profile and hero", UserIcon]] as const).map(([k, label, Icon]) => (
+      {/* tabs */}
+      <div className="inline-flex flex-wrap gap-1 rounded-full border border-[#d8b46a]/20 bg-[#1d0f17]/70 p-1 backdrop-blur">
+        {([["albums", "Albums and photos", Layers], ["profile", "Profile and hero", UserIcon], ["reviews", "Client reviews", Quote]] as const).map(([k, l, Icon]) => (
           <button key={k} onClick={() => setTab(k)}
-            className={cn("flex items-center gap-2 rounded-xl px-5 py-2.5 text-sm font-bold transition", tab === k ? "bg-primary text-black" : "text-white/60 hover:text-white")}>
-            <Icon className="h-4 w-4" /> {label}
-            {k === "profile" && dirty && <span className="h-2 w-2 rounded-full bg-amber-400" />}
+            className={cn("flex items-center gap-2 rounded-full px-5 py-2.5 text-sm font-medium transition", tab === k ? gold : "text-[#f3e9d8]/60 hover:text-[#f3e9d8]")}>
+            <Icon className="h-4 w-4" /> {l}
+            {k !== "albums" && dirty && tab !== k && <span className="h-2 w-2 rounded-full bg-[#c98a92]" />}
           </button>
         ))}
       </div>
 
       {/* ───────── PROFILE ───────── */}
       {tab === "profile" && (
-        <div className="grid gap-6 lg:grid-cols-5">
+        <div className="hp-in grid gap-6 lg:grid-cols-5">
           <div className={cn(card, "lg:col-span-3")}>
-            <div className={cardHead}><h3 className="font-bold text-white">About you</h3></div>
+            <div className={cardHead}><h3 className={h2}>About you</h3></div>
             <div className="space-y-5 p-5">
               <div>
-                <label className="mb-1.5 block text-xs font-bold text-muted-foreground">Your name (shown in the big headline)</label>
+                <label className={label}>Your name (shown in the big headline)</label>
                 <Input value={form.ownerName} onChange={(e) => set("ownerName", e.target.value)} className={field} />
               </div>
               <div>
-                <label className="mb-1.5 block text-xs font-bold text-muted-foreground">Tagline under your name</label>
+                <label className={label}>Tagline under your name</label>
                 <Textarea value={form.bioText} onChange={(e) => set("bioText", e.target.value)} placeholder="One line that sums up your style" className={cn(field, "h-20 resize-none")} />
               </div>
               <div>
-                <label className="mb-1.5 block text-xs font-bold text-muted-foreground">About section text</label>
+                <label className={label}>About section text</label>
                 <Textarea value={form.aboutText} onChange={(e) => set("aboutText", e.target.value)} placeholder="Tell clients about your work and approach" className={cn(field, "h-32 resize-none")} />
               </div>
               <div className="grid gap-4 sm:grid-cols-3">
-                <div><label className="mb-1.5 block text-xs font-bold text-muted-foreground">WhatsApp number</label><Input value={form.whatsapp} onChange={(e) => set("whatsapp", e.target.value)} placeholder="923001234567" className={field} /></div>
-                <div><label className="mb-1.5 block text-xs font-bold text-muted-foreground">Email</label><Input type="email" value={form.email} onChange={(e) => set("email", e.target.value)} placeholder="info@hafash.pk" className={field} /></div>
-                <div><label className="mb-1.5 block text-xs font-bold text-muted-foreground">Instagram link</label><Input value={form.instagram} onChange={(e) => set("instagram", e.target.value)} placeholder="https://instagram.com/…" className={field} /></div>
+                <div><label className={label}>WhatsApp number</label><Input value={form.whatsapp} onChange={(e) => set("whatsapp", e.target.value)} placeholder="923001234567" className={field} /></div>
+                <div><label className={label}>Email</label><Input type="email" value={form.email} onChange={(e) => set("email", e.target.value)} placeholder="info@hafash.pk" className={field} /></div>
+                <div><label className={label}>Instagram link</label><Input value={form.instagram} onChange={(e) => set("instagram", e.target.value)} placeholder="https://instagram.com/…" className={field} /></div>
               </div>
-              <div className="grid gap-4 border-t border-white/10 pt-5 sm:grid-cols-3">
-                <div><label className="mb-1.5 block text-xs font-bold text-muted-foreground">Years of experience</label><Input value={form.yearsExperience} onChange={(e) => set("yearsExperience", e.target.value)} className={field} /></div>
-                <div><label className="mb-1.5 block text-xs font-bold text-muted-foreground">Weddings covered</label><Input value={form.totalWeddings} onChange={(e) => set("totalWeddings", e.target.value)} className={field} /></div>
-                <div><label className="mb-1.5 block text-xs font-bold text-muted-foreground">Happy clients</label><Input value={form.happyClients} onChange={(e) => set("happyClients", e.target.value)} className={field} /></div>
+              <div className="grid gap-4 border-t border-[#d8b46a]/10 pt-5 sm:grid-cols-3">
+                <div><label className={label}>Years of experience</label><Input value={form.yearsExperience} onChange={(e) => set("yearsExperience", e.target.value)} className={field} /></div>
+                <div><label className={label}>Weddings covered</label><Input value={form.totalWeddings} onChange={(e) => set("totalWeddings", e.target.value)} className={field} /></div>
+                <div><label className={label}>Happy clients</label><Input value={form.happyClients} onChange={(e) => set("happyClients", e.target.value)} className={field} /></div>
               </div>
             </div>
           </div>
 
           <div className="space-y-6 lg:col-span-2">
             <div className={card}>
-              <div className={cardHead}><h3 className="font-bold text-white">Hero picture</h3></div>
-              <div className="space-y-3 p-5">
-                <div className="relative aspect-video overflow-hidden rounded-2xl border border-white/10 bg-black">
+              <div className={cardHead}><h3 className={h2}>Hero picture</h3></div>
+              <div className="space-y-4 p-5">
+                <div className="relative mx-auto aspect-[3/4.3] w-40 overflow-hidden rounded-b-xl rounded-t-full border border-[#d8b46a]/25 bg-[#12080d] shadow-[0_20px_50px_rgba(0,0,0,0.5)]">
                   {heroPreview ? <img src={heroPreview} alt="Hero" className="h-full w-full object-cover" onError={(e) => (e.currentTarget.style.display = "none")} />
-                    : <div className="flex h-full items-center justify-center text-sm text-muted-foreground">No hero picture yet</div>}
+                    : <div className="flex h-full items-center justify-center px-3 text-center text-xs text-[#f3e9d8]/45">No hero picture yet</div>}
                 </div>
                 <input ref={heroInput} type="file" accept="image/*" className="hidden" onChange={(e) => uploadMedia(e, "hero")} />
-                <Button onClick={() => heroInput.current?.click()} disabled={uploadingMedia === "hero"} variant="outline" className="w-full gap-2 rounded-xl border-primary/40 text-primary hover:bg-primary/10">
+                <Button onClick={() => heroInput.current?.click()} disabled={uploadingMedia === "hero"} variant="outline" className={cn("w-full gap-2 rounded-full", goldOutline)}>
                   {uploadingMedia === "hero" ? <Loader2 className="h-4 w-4 animate-spin" /> : <UploadCloud className="h-4 w-4" />}
                   {uploadingMedia === "hero" ? "Uploading…" : heroPreview ? "Replace hero picture" : "Upload hero picture"}
                 </Button>
-                <p className="text-[11px] text-muted-foreground">The hero slideshow also uses the best photos from your albums automatically.</p>
+                <p className="text-[11px] text-[#f3e9d8]/45">It shows inside the arch on your page. The slideshow also adds the best photos from your albums automatically.</p>
               </div>
             </div>
 
             <div className={card}>
-              <div className={cardHead}><h3 className="font-bold text-white">Portrait (about section)</h3></div>
-              <div className="space-y-3 p-5">
-                <div className="mx-auto aspect-[3/4] w-40 overflow-hidden rounded-t-full rounded-b-xl border border-white/10 bg-black">
+              <div className={cardHead}><h3 className={h2}>Portrait (about section)</h3></div>
+              <div className="space-y-4 p-5">
+                <div className="mx-auto aspect-[3/4.2] w-40 overflow-hidden rounded-b-xl rounded-t-full border border-[#d8b46a]/25 bg-[#12080d] shadow-[0_20px_50px_rgba(0,0,0,0.5)]">
                   {aboutPreview ? <img src={aboutPreview} alt="Portrait" className="h-full w-full object-cover" onError={(e) => (e.currentTarget.style.display = "none")} />
-                    : <div className="flex h-full items-center justify-center px-3 text-center text-xs text-muted-foreground">No portrait yet</div>}
+                    : <div className="flex h-full items-center justify-center px-3 text-center text-xs text-[#f3e9d8]/45">No portrait yet</div>}
                 </div>
                 <input ref={aboutInput} type="file" accept="image/*" className="hidden" onChange={(e) => uploadMedia(e, "about")} />
-                <Button onClick={() => aboutInput.current?.click()} disabled={uploadingMedia === "about"} variant="outline" className="w-full gap-2 rounded-xl border-primary/40 text-primary hover:bg-primary/10">
+                <Button onClick={() => aboutInput.current?.click()} disabled={uploadingMedia === "about"} variant="outline" className={cn("w-full gap-2 rounded-full", goldOutline)}>
                   {uploadingMedia === "about" ? <Loader2 className="h-4 w-4 animate-spin" /> : <UploadCloud className="h-4 w-4" />}
                   {uploadingMedia === "about" ? "Uploading…" : aboutPreview ? "Replace portrait" : "Upload portrait"}
                 </Button>
@@ -483,22 +563,56 @@ export default function AdminPortfolioManager() {
         </div>
       )}
 
+      {/* ───────── REVIEWS ───────── */}
+      {tab === "reviews" && (
+        <div className={cn(card, "hp-in")}>
+          <div className={cardHead}>
+            <div>
+              <h3 className={h2}>Client reviews</h3>
+              <p className="mt-0.5 text-xs text-[#f3e9d8]/50">Shown as a slow-moving quote section on your page. It stays hidden until you add one.</p>
+            </div>
+            <Button onClick={() => setReviews((r) => [...r, { name: "", event: "", text: "" }])} disabled={reviews.length >= 8} className={cn("gap-1.5 rounded-full font-medium", gold)}>
+              <Plus className="h-4 w-4" /> Add review
+            </Button>
+          </div>
+          <div className="space-y-4 p-5">
+            {reviews.length === 0 ? (
+              <div className="flex flex-col items-center gap-3 rounded-2xl border border-dashed border-[#d8b46a]/25 p-12 text-center">
+                <Quote className="h-10 w-10 text-[#d8b46a]/40" />
+                <p className="hp-serif text-2xl font-semibold">No reviews yet</p>
+                <p className="max-w-sm text-sm text-[#f3e9d8]/50">Add a few kind words from real clients. Short quotes work best, one or two sentences.</p>
+              </div>
+            ) : reviews.map((r, i) => (
+              <div key={i} className="grid gap-3 rounded-2xl border border-[#d8b46a]/15 bg-[#12080d]/60 p-4 md:grid-cols-[1fr_1fr_auto]">
+                <div><label className={label}>Client name</label><Input value={r.name} onChange={(e) => setReview(i, "name", e.target.value)} placeholder="Ayesha and Bilal" className={field} /></div>
+                <div><label className={label}>Event</label><Input value={r.event} onChange={(e) => setReview(i, "event", e.target.value)} placeholder="Wedding, Lahore" className={field} /></div>
+                <Button variant="ghost" size="icon" aria-label="Remove review" onClick={() => setReviews((list) => list.filter((_, idx) => idx !== i))} className="h-10 w-10 self-end rounded-full text-destructive hover:bg-destructive/10"><Trash2 className="h-4 w-4" /></Button>
+                <div className="md:col-span-3">
+                  <label className={label}>Their words</label>
+                  <Textarea value={r.text} onChange={(e) => setReview(i, "text", e.target.value)} placeholder="They made us feel so comfortable that the pictures look like us." className={cn(field, "h-24 resize-none")} />
+                </div>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
       {/* ───────── ALBUMS ───────── */}
       {tab === "albums" && (
-        <div className="grid items-start gap-6 lg:grid-cols-[340px_1fr]">
+        <div className="hp-in grid items-start gap-6 lg:grid-cols-[340px_1fr]">
           {/* list */}
           <div className={cn(card, "lg:sticky lg:top-6")}>
-            <div className={cardHead}><h3 className="font-bold text-white">Albums</h3><span className="text-xs text-muted-foreground">Order = order on your page</span></div>
+            <div className={cardHead}><h3 className={h2}>Albums</h3><span className="text-xs text-[#f3e9d8]/45">Order = order on your page</span></div>
             <div className="space-y-3 p-4">
               <div className="flex gap-2">
                 <Input value={newName} onChange={(e) => setNewName(e.target.value)} onKeyDown={(e) => e.key === "Enter" && createAlbum()} placeholder="New album, e.g. Barat" className={field} />
-                <Button onClick={createAlbum} disabled={creating || !newName.trim()} className="shrink-0 gap-1.5 rounded-xl bg-primary font-bold text-black">
+                <Button onClick={createAlbum} disabled={creating || !newName.trim()} className={cn("shrink-0 gap-1.5 rounded-full font-medium", gold)}>
                   {creating ? <Loader2 className="h-4 w-4 animate-spin" /> : <FolderPlus className="h-4 w-4" />} Add
                 </Button>
               </div>
 
               {albums.length === 0 ? (
-                <p className="rounded-2xl border border-dashed border-white/10 p-8 text-center text-sm text-muted-foreground">No albums yet. Create your first one above.</p>
+                <p className="rounded-2xl border border-dashed border-[#d8b46a]/25 p-8 text-center text-sm text-[#f3e9d8]/50">No albums yet. Create your first one above.</p>
               ) : (
                 <ul className="space-y-2">
                   {albums.map((a, i) => {
@@ -506,19 +620,19 @@ export default function AdminPortfolioManager() {
                     const active = a.id === selectedId;
                     return (
                       <li key={a.id}>
-                        <div className={cn("group flex items-center gap-3 rounded-2xl border p-2 transition", active ? "border-primary bg-primary/10" : "border-white/10 bg-black hover:border-white/30", a.hidden && "opacity-60")}>
+                        <div className={cn("group flex items-center gap-3 rounded-2xl border p-2 transition", active ? "border-[#d8b46a]/70 bg-[#d8b46a]/10" : "border-[#d8b46a]/10 bg-[#12080d]/70 hover:border-[#d8b46a]/40", a.hidden && "opacity-60")}>
                           <button onClick={() => setSelectedId(a.id)} className="flex min-w-0 flex-1 items-center gap-3 text-left">
-                            <span className="h-14 w-14 shrink-0 overflow-hidden rounded-xl bg-[#1a1a1a]">
-                              {cover ? <img src={cover} alt="" className="h-full w-full object-cover" loading="lazy" /> : <span className="flex h-full items-center justify-center"><ImageIcon className="h-5 w-5 text-white/20" /></span>}
+                            <span className={cn("h-16 w-12 shrink-0 overflow-hidden bg-[#1d0f17] ring-1 ring-[#d8b46a]/25", arch)}>
+                              {cover ? <img src={cover} alt="" className="h-full w-full object-cover" loading="lazy" /> : <span className="flex h-full items-center justify-center"><ImageIcon className="h-4 w-4 text-[#f3e9d8]/20" /></span>}
                             </span>
                             <span className="min-w-0">
-                              <span className="block truncate font-bold capitalize text-white">{a.name}</span>
-                              <span className="text-xs text-muted-foreground">{a.photos?.length || 0} items{a.hidden ? " · hidden" : ""}</span>
+                              <span className="hp-serif block truncate text-xl font-semibold capitalize leading-tight">{a.name}</span>
+                              <span className="text-xs text-[#f3e9d8]/50">{a.photos?.length || 0} items{a.hidden ? " · hidden" : ""}</span>
                             </span>
                           </button>
                           <div className="flex flex-col">
-                            <button onClick={() => moveAlbum(a.id, -1)} disabled={i === 0} aria-label="Move up" className="rounded p-0.5 text-white/50 hover:text-white disabled:opacity-20"><ChevronUp className="h-4 w-4" /></button>
-                            <button onClick={() => moveAlbum(a.id, 1)} disabled={i === albums.length - 1} aria-label="Move down" className="rounded p-0.5 text-white/50 hover:text-white disabled:opacity-20"><ChevronDown className="h-4 w-4" /></button>
+                            <button onClick={() => moveAlbum(a.id, -1)} disabled={i === 0} aria-label="Move up" className="rounded p-0.5 text-[#f3e9d8]/50 hover:text-[#d8b46a] disabled:opacity-20"><ChevronUp className="h-4 w-4" /></button>
+                            <button onClick={() => moveAlbum(a.id, 1)} disabled={i === albums.length - 1} aria-label="Move down" className="rounded p-0.5 text-[#f3e9d8]/50 hover:text-[#d8b46a] disabled:opacity-20"><ChevronDown className="h-4 w-4" /></button>
                           </div>
                         </div>
                       </li>
@@ -532,30 +646,30 @@ export default function AdminPortfolioManager() {
           {/* detail */}
           {!album ? (
             <div className={cn(card, "flex min-h-[320px] flex-col items-center justify-center gap-3 p-10 text-center")}>
-              <Layers className="h-12 w-12 text-white/15" />
-              <p className="font-bold text-white">Pick an album to manage it</p>
-              <p className="max-w-sm text-sm text-muted-foreground">You can rename it, upload photos, group them, choose the cover, hide it from the page, or change its order.</p>
+              <span className={cn("flex h-24 w-16 items-center justify-center border border-[#d8b46a]/30", arch)}><Layers className="h-6 w-6 text-[#d8b46a]/50" /></span>
+              <p className="hp-serif text-2xl font-semibold">Pick an album to manage it</p>
+              <p className="max-w-sm text-sm text-[#f3e9d8]/50">You can rename it, upload photos, group them, choose the cover, hide it from the page, or change its order.</p>
             </div>
           ) : (
             <div className={card}>
               <div className={cn(cardHead, "flex-wrap")}>
                 <div className="flex min-w-0 flex-1 items-center gap-2">
                   <Input value={nameDraft} onChange={(e) => setNameDraft(e.target.value)} onKeyDown={(e) => e.key === "Enter" && nameDraft.trim() && nameDraft.trim() !== album.name && patchAlbum(album.id, { name: nameDraft.trim() }, "Album renamed")}
-                    className={cn(field, "h-11 max-w-xs font-headline text-lg font-bold text-primary")} aria-label="Album name" />
+                    className={cn(field, "hp-serif h-12 max-w-xs text-2xl font-semibold text-[#e6c987]")} aria-label="Album name" />
                   {nameDraft.trim() && nameDraft.trim() !== album.name && (
-                    <Button size="sm" onClick={() => patchAlbum(album.id, { name: nameDraft.trim() }, "Album renamed")} className="gap-1.5 rounded-lg bg-primary font-bold text-black"><Save className="h-3.5 w-3.5" /> Rename</Button>
+                    <Button size="sm" onClick={() => patchAlbum(album.id, { name: nameDraft.trim() }, "Album renamed")} className={cn("gap-1.5 rounded-full font-medium", gold)}><Save className="h-3.5 w-3.5" /> Rename</Button>
                   )}
                 </div>
                 <div className="flex items-center gap-4">
-                  <label className="flex items-center gap-2 text-sm text-white">
+                  <label className="flex items-center gap-2 text-sm">
                     <Switch checked={album.hidden !== true} onCheckedChange={(v) => patchAlbum(album.id, { hidden: !v }, v ? "Album is visible" : "Album hidden from your page")} />
-                    {album.hidden ? <EyeOff className="h-4 w-4 text-muted-foreground" /> : <Eye className="h-4 w-4 text-primary" />}
+                    {album.hidden ? <EyeOff className="h-4 w-4 text-[#f3e9d8]/50" /> : <Eye className="h-4 w-4 text-[#d8b46a]" />}
                     <span className="hidden sm:inline">{album.hidden ? "Hidden" : "Visible"}</span>
                   </label>
-                  <Button variant="outline" size="icon" aria-label="Refresh pictures" onClick={() => { setUrlMap({}); setRefreshTick((t) => t + 1); }} className="h-10 w-10 rounded-xl border-white/10 bg-black text-white hover:bg-[#1c1c1c]">
+                  <Button variant="outline" size="icon" aria-label="Refresh pictures" onClick={() => { setUrlMap({}); setRefreshTick((t) => t + 1); }} className={cn("h-10 w-10 rounded-full", goldOutline)}>
                     <RefreshCw className={cn("h-4 w-4", loadingUrls && "animate-spin")} />
                   </Button>
-                  <Button variant="ghost" size="icon" aria-label="Delete album" onClick={() => setConfirmAlbum(album)} className="h-10 w-10 rounded-xl text-destructive hover:bg-destructive/10"><Trash2 className="h-4 w-4" /></Button>
+                  <Button variant="ghost" size="icon" aria-label="Delete album" onClick={() => setConfirmAlbum(album)} className="h-10 w-10 rounded-full text-destructive hover:bg-destructive/10"><Trash2 className="h-4 w-4" /></Button>
                 </div>
               </div>
 
@@ -563,10 +677,10 @@ export default function AdminPortfolioManager() {
                 {/* upload */}
                 <div className="grid gap-3 md:grid-cols-[1fr_2fr]">
                   <div>
-                    <label className="mb-1.5 block text-xs font-bold text-muted-foreground">Group name for new uploads</label>
+                    <label className={label}>Group name for new uploads</label>
                     <Input list="portfolio-groups" value={uploadCaption} onChange={(e) => setUploadCaption(e.target.value)} placeholder="e.g. Alara, Bridal, Mehndi" className={field} />
                     <datalist id="portfolio-groups">{groups.map(([g]) => <option key={g} value={g} />)}</datalist>
-                    <p className="mt-1.5 text-[11px] text-muted-foreground">Each group becomes a round highlight on your portfolio. Leave empty for “General”.</p>
+                    <p className="mt-1.5 text-[11px] text-[#f3e9d8]/45">Each group becomes a round highlight on your portfolio. Leave empty for “General”.</p>
                   </div>
                   <div
                     onDragOver={(e) => { e.preventDefault(); setDragOver(true); }}
@@ -575,19 +689,19 @@ export default function AdminPortfolioManager() {
                     onClick={() => !uploading && fileInput.current?.click()}
                     role="button" tabIndex={0}
                     onKeyDown={(e) => e.key === "Enter" && !uploading && fileInput.current?.click()}
-                    className={cn("flex min-h-[120px] cursor-pointer flex-col items-center justify-center rounded-2xl border-2 border-dashed px-4 text-center transition", dragOver ? "border-primary bg-primary/10" : "border-white/15 bg-black hover:border-primary/60")}
+                    className={cn("flex min-h-[120px] cursor-pointer flex-col items-center justify-center rounded-2xl border-2 border-dashed px-4 text-center transition", dragOver ? "border-[#d8b46a] bg-[#d8b46a]/10" : "border-[#d8b46a]/25 bg-[#12080d]/60 hover:border-[#d8b46a]/60")}
                   >
                     <input ref={fileInput} type="file" multiple accept="image/*,video/*" className="hidden" onChange={(e) => e.target.files && handleFiles(e.target.files)} />
                     {uploading ? (
                       <div className="w-full max-w-xs">
-                        <p className="mb-2 flex items-center justify-center gap-2 text-sm font-bold text-white"><Loader2 className="h-4 w-4 animate-spin text-primary" /> Uploading {uploading.done} of {uploading.total}</p>
-                        <div className="h-1.5 overflow-hidden rounded-full bg-white/10"><div className="h-full bg-primary transition-all" style={{ width: `${(uploading.done / uploading.total) * 100}%` }} /></div>
+                        <p className="mb-2 flex items-center justify-center gap-2 text-sm font-medium"><Loader2 className="h-4 w-4 animate-spin text-[#d8b46a]" /> Uploading {uploading.done} of {uploading.total}</p>
+                        <div className="h-1.5 overflow-hidden rounded-full bg-[#f3e9d8]/10"><div className="h-full bg-gradient-to-r from-[#e6c987] to-[#c79c4d] transition-all" style={{ width: `${(uploading.done / uploading.total) * 100}%` }} /></div>
                       </div>
                     ) : (
                       <>
-                        <UploadCloud className="mb-2 h-7 w-7 text-primary" />
-                        <p className="text-sm font-bold text-white">Drop photos and videos here, or click to choose</p>
-                        <p className="mt-1 text-[11px] text-muted-foreground">Pictures are optimised (WebP) and a small preview is made. The original is not kept.</p>
+                        <UploadCloud className="mb-2 h-7 w-7 text-[#d8b46a]" />
+                        <p className="text-sm font-medium">Drop photos and videos here, or click to choose</p>
+                        <p className="mt-1 text-[11px] text-[#f3e9d8]/45">Pictures are optimised (WebP) and a small preview is made. The original is not kept.</p>
                       </>
                     )}
                   </div>
@@ -595,34 +709,34 @@ export default function AdminPortfolioManager() {
 
                 {/* toolbar */}
                 {photos.length > 0 && (
-                  <div className="flex flex-wrap items-center justify-between gap-3 border-t border-white/10 pt-5">
+                  <div className="flex flex-wrap items-center justify-between gap-3 border-t border-[#d8b46a]/10 pt-5">
                     <div className="flex flex-wrap gap-2">
-                      <button onClick={() => setGroupFilter(null)} className={cn("rounded-full border px-3.5 py-1.5 text-xs font-bold transition", !groupFilter ? "border-primary bg-primary text-black" : "border-white/15 text-white/70 hover:text-white")}>All ({photos.length})</button>
+                      <button onClick={() => setGroupFilter(null)} className={cn("rounded-full border px-3.5 py-1.5 text-xs font-medium transition", !groupFilter ? "border-transparent " + gold : "border-[#f3e9d8]/15 text-[#f3e9d8]/65 hover:text-[#f3e9d8]")}>All ({photos.length})</button>
                       {groups.map(([g, n]) => (
-                        <button key={g} onClick={() => setGroupFilter(g)} className={cn("rounded-full border px-3.5 py-1.5 text-xs font-bold capitalize transition", groupFilter === g ? "border-primary bg-primary text-black" : "border-white/15 text-white/70 hover:text-white")}>{g} ({n})</button>
+                        <button key={g} onClick={() => setGroupFilter(g)} className={cn("rounded-full border px-3.5 py-1.5 text-xs font-medium capitalize transition", groupFilter === g ? "border-transparent " + gold : "border-[#f3e9d8]/15 text-[#f3e9d8]/65 hover:text-[#f3e9d8]")}>{g} ({n})</button>
                       ))}
                     </div>
-                    <Button size="sm" variant="ghost" onClick={() => { setSelectMode((v) => !v); setPicked(new Set()); }} className={cn("gap-1.5 rounded-lg text-xs font-bold", selectMode ? "bg-white/10 text-white" : "text-muted-foreground hover:text-white")}>
+                    <Button size="sm" variant="ghost" onClick={() => { setSelectMode((v) => !v); setPicked(new Set()); }} className={cn("gap-1.5 rounded-full text-xs font-medium", selectMode ? "bg-[#d8b46a]/15 text-[#e6c987]" : "text-[#f3e9d8]/55 hover:text-[#f3e9d8]")}>
                       <CheckSquare className="h-3.5 w-3.5" /> {selectMode ? "Done" : "Select"}
                     </Button>
                   </div>
                 )}
 
                 {selectMode && (
-                  <div className="flex flex-wrap items-center gap-3 rounded-2xl border border-primary/30 bg-primary/10 p-3">
-                    <span className="text-sm font-bold text-white">{picked.size} selected</span>
-                    <Button size="sm" variant="ghost" className="h-8 text-xs font-bold text-white hover:bg-white/10" onClick={() => setPicked(new Set(shown.map((p) => p.key)))}>Select all shown</Button>
+                  <div className="flex flex-wrap items-center gap-3 rounded-2xl border border-[#d8b46a]/30 bg-[#d8b46a]/10 p-3">
+                    <span className="text-sm font-medium">{picked.size} selected</span>
+                    <Button size="sm" variant="ghost" className="h-8 text-xs font-medium hover:bg-[#f3e9d8]/10" onClick={() => setPicked(new Set(shown.map((p) => p.key)))}>Select all shown</Button>
                     <div className="ml-auto flex flex-wrap items-center gap-2">
                       <Input list="portfolio-groups" value={moveTo} onChange={(e) => setMoveTo(e.target.value)} placeholder="Move to group…" className={cn(field, "h-8 w-44 text-xs")} />
-                      <Button size="sm" disabled={!moveTo.trim() || picked.size === 0} onClick={applyGroup} className="h-8 rounded-lg bg-primary text-xs font-bold text-black">Apply</Button>
-                      <Button size="sm" variant="destructive" disabled={picked.size === 0} onClick={() => setConfirmPhotos(Array.from(picked))} className="h-8 gap-1.5 rounded-lg text-xs font-bold"><Trash2 className="h-3.5 w-3.5" /> Delete</Button>
+                      <Button size="sm" disabled={!moveTo.trim() || picked.size === 0} onClick={applyGroup} className={cn("h-8 rounded-full text-xs font-medium", gold)}>Apply</Button>
+                      <Button size="sm" variant="destructive" disabled={picked.size === 0} onClick={() => setConfirmPhotos(Array.from(picked))} className="h-8 gap-1.5 rounded-full text-xs font-medium"><Trash2 className="h-3.5 w-3.5" /> Delete</Button>
                     </div>
                   </div>
                 )}
 
                 {/* grid */}
                 {photos.length === 0 ? (
-                  <p className="py-10 text-center text-sm italic text-muted-foreground">This album is empty. Upload photos above.</p>
+                  <p className="py-10 text-center text-sm italic text-[#f3e9d8]/50">This album is empty. Upload photos above.</p>
                 ) : (
                   <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5">
                     {shown.map((p) => {
@@ -631,24 +745,24 @@ export default function AdminPortfolioManager() {
                       const isCover = album.coverKey ? album.coverKey === p.key : photos[0]?.key === p.key;
                       const isPicked = picked.has(p.key);
                       return (
-                        <div key={p.key} className={cn("group relative aspect-[4/5] overflow-hidden rounded-2xl border bg-black transition", isPicked ? "border-primary ring-2 ring-primary/50" : "border-white/10 hover:border-white/30")}>
+                        <div key={p.key} className={cn("group relative aspect-[4/5] overflow-hidden rounded-2xl border bg-[#12080d] transition", isPicked ? "border-[#d8b46a] ring-2 ring-[#d8b46a]/50" : "border-[#d8b46a]/10 hover:border-[#d8b46a]/50")}>
                           <button type="button" onClick={() => selectMode && togglePick(p.key)} className="absolute inset-0 h-full w-full" aria-label={selectMode ? "Select" : "Photo"}>
-                            {!src ? <span className="absolute inset-0 animate-pulse bg-white/5" />
+                            {!src ? <span className="absolute inset-0 animate-pulse bg-[#f3e9d8]/5" />
                               : vid ? <video src={urlMap[p.key] || src} className="h-full w-full object-cover" muted preload="metadata" />
-                              : <img src={src} alt="" loading="lazy" className={cn("h-full w-full object-cover transition", isPicked && "scale-95 opacity-80")} onError={(e) => (e.currentTarget.style.opacity = "0.15")} />}
+                              : <img src={src} alt="" loading="lazy" className={cn("h-full w-full object-cover transition duration-500 group-hover:scale-[1.04]", isPicked && "scale-95 opacity-80")} onError={(e) => (e.currentTarget.style.opacity = "0.15")} />}
                           </button>
-                          {vid && <span className="pointer-events-none absolute left-2 top-2 flex items-center gap-1 rounded-md bg-black/70 px-1.5 py-1 text-[10px] font-bold text-white"><Film className="h-3 w-3" /> Video</span>}
-                          <span className="pointer-events-none absolute bottom-2 left-2 max-w-[80%] truncate rounded-md bg-black/70 px-2 py-1 text-[10px] font-bold capitalize text-white">{p.caption}</span>
-                          {isCover && <span className="pointer-events-none absolute right-2 top-2 flex items-center gap-1 rounded-md bg-primary px-1.5 py-1 text-[10px] font-bold text-black"><Star className="h-3 w-3 fill-black" /> Cover</span>}
+                          {vid && <span className="pointer-events-none absolute left-2 top-2 flex items-center gap-1 rounded-md bg-[#12080d]/80 px-1.5 py-1 text-[10px] font-medium"><Film className="h-3 w-3" /> Video</span>}
+                          <span className="pointer-events-none absolute bottom-2 left-2 max-w-[80%] truncate rounded-md bg-[#12080d]/80 px-2 py-1 text-[10px] font-medium capitalize">{p.caption}</span>
+                          {isCover && <span className={cn("pointer-events-none absolute right-2 top-2 flex items-center gap-1 rounded-md px-1.5 py-1 text-[10px] font-semibold", gold)}><Star className="h-3 w-3 fill-[#1d0f17]" /> Cover</span>}
                           {!selectMode && (
-                            <div className="absolute inset-x-0 top-0 flex justify-end gap-1 bg-gradient-to-b from-black/70 to-transparent p-2 opacity-0 transition group-hover:opacity-100 focus-within:opacity-100">
+                            <div className="absolute inset-x-0 top-0 flex justify-end gap-1 bg-gradient-to-b from-[#12080d]/80 to-transparent p-2 opacity-0 transition group-hover:opacity-100 focus-within:opacity-100">
                               {!vid && !isCover && (
-                                <button onClick={() => patchAlbum(album.id, { coverKey: p.key }, "Cover updated")} title="Use as album cover" className="rounded-lg bg-black/70 p-1.5 text-white hover:bg-primary hover:text-black"><Star className="h-4 w-4" /></button>
+                                <button onClick={() => patchAlbum(album.id, { coverKey: p.key }, "Cover updated")} title="Use as album cover" className="rounded-lg bg-[#12080d]/80 p-1.5 hover:bg-[#d8b46a] hover:text-[#1d0f17]"><Star className="h-4 w-4" /></button>
                               )}
-                              <button onClick={() => setConfirmPhotos([p.key])} title="Delete" className="rounded-lg bg-black/70 p-1.5 text-white hover:bg-destructive"><X className="h-4 w-4" /></button>
+                              <button onClick={() => setConfirmPhotos([p.key])} title="Delete" className="rounded-lg bg-[#12080d]/80 p-1.5 hover:bg-destructive"><X className="h-4 w-4" /></button>
                             </div>
                           )}
-                          {selectMode && <span className={cn("pointer-events-none absolute right-2 top-2 flex h-6 w-6 items-center justify-center rounded-full border-2", isPicked ? "border-primary bg-primary text-black" : "border-white/70 bg-black/40")}>{isPicked && <CheckSquare className="h-3.5 w-3.5" />}</span>}
+                          {selectMode && <span className={cn("pointer-events-none absolute right-2 top-2 flex h-6 w-6 items-center justify-center rounded-full border-2", isPicked ? "border-[#d8b46a] bg-[#d8b46a] text-[#1d0f17]" : "border-[#f3e9d8]/70 bg-[#12080d]/40")}>{isPicked && <Check className="h-3.5 w-3.5" />}</span>}
                         </div>
                       );
                     })}
@@ -660,14 +774,14 @@ export default function AdminPortfolioManager() {
         </div>
       )}
 
-      {/* sticky save bar for the profile tab */}
+      {/* sticky save bar for the profile and reviews tabs */}
       {dirty && (
         <div className="fixed inset-x-0 bottom-0 z-40 flex justify-center px-4 pb-5">
-          <div className="flex w-full max-w-xl items-center justify-between gap-4 rounded-2xl border border-primary/40 bg-[#161616]/95 p-3 pl-5 shadow-[0_20px_60px_rgba(0,0,0,0.6)] backdrop-blur-xl">
-            <p className="text-sm font-bold text-white">You have unsaved changes</p>
+          <div className="hp-in flex w-full max-w-xl items-center justify-between gap-4 rounded-full border border-[#d8b46a]/40 bg-[#1d0f17]/95 p-2.5 pl-6 shadow-[0_20px_60px_rgba(0,0,0,0.6)] backdrop-blur-xl">
+            <p className="text-sm font-medium">You have unsaved changes</p>
             <div className="flex gap-2">
-              <Button variant="ghost" size="sm" onClick={() => setForm(initial)} disabled={saving} className="rounded-lg text-white hover:bg-white/10">Discard</Button>
-              <Button size="sm" onClick={saveProfile} disabled={saving} className="gap-2 rounded-lg bg-primary px-5 font-bold text-black">
+              <Button variant="ghost" size="sm" onClick={discard} disabled={saving} className="rounded-full hover:bg-[#f3e9d8]/10">Discard</Button>
+              <Button size="sm" onClick={saveProfile} disabled={saving} className={cn("gap-2 rounded-full px-5 font-medium", gold)}>
                 {saving ? <Loader2 className="h-4 w-4 animate-spin" /> : <Save className="h-4 w-4" />} Save changes
               </Button>
             </div>
@@ -677,30 +791,30 @@ export default function AdminPortfolioManager() {
 
       {/* confirm: delete album */}
       <AlertDialog open={!!confirmAlbum} onOpenChange={(o) => !o && setConfirmAlbum(null)}>
-        <AlertDialogContent className="max-w-sm rounded-2xl border border-white/10 bg-[#111] p-6">
+        <AlertDialogContent className="max-w-sm rounded-3xl border border-[#d8b46a]/20 bg-[#1d0f17] p-6 text-[#f3e9d8]">
           <AlertDialogHeader>
-            <AlertDialogTitle className="font-headline text-lg font-bold text-white">Delete “{confirmAlbum?.name}”?</AlertDialogTitle>
-            <AlertDialogDescription className="text-sm text-muted-foreground">
+            <AlertDialogTitle className="hp-serif text-2xl font-semibold">Delete “{confirmAlbum?.name}”?</AlertDialogTitle>
+            <AlertDialogDescription className="text-sm text-[#f3e9d8]/55">
               The album and its {confirmAlbum?.photos?.length || 0} files will be removed from your portfolio and from storage. This cannot be undone.
             </AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter className="mt-4 flex gap-3">
-            <AlertDialogCancel className="h-11 flex-1 rounded-xl border-white/10 font-bold text-white hover:bg-[#222]">Keep album</AlertDialogCancel>
-            <AlertDialogAction onClick={deleteAlbum} className="h-11 flex-1 rounded-xl bg-destructive font-bold text-white hover:bg-destructive/90">Delete album</AlertDialogAction>
+            <AlertDialogCancel className="h-11 flex-1 rounded-full border-[#d8b46a]/30 bg-transparent font-medium text-[#f3e9d8] hover:bg-[#d8b46a]/10">Keep album</AlertDialogCancel>
+            <AlertDialogAction onClick={deleteAlbum} className="h-11 flex-1 rounded-full bg-destructive font-medium text-white hover:bg-destructive/90">Delete album</AlertDialogAction>
           </AlertDialogFooter>
         </AlertDialogContent>
       </AlertDialog>
 
       {/* confirm: delete photos */}
       <AlertDialog open={!!confirmPhotos} onOpenChange={(o) => !o && setConfirmPhotos(null)}>
-        <AlertDialogContent className="max-w-sm rounded-2xl border border-white/10 bg-[#111] p-6">
+        <AlertDialogContent className="max-w-sm rounded-3xl border border-[#d8b46a]/20 bg-[#1d0f17] p-6 text-[#f3e9d8]">
           <AlertDialogHeader>
-            <AlertDialogTitle className="font-headline text-lg font-bold text-white">Delete {confirmPhotos?.length} {confirmPhotos?.length === 1 ? "item" : "items"}?</AlertDialogTitle>
-            <AlertDialogDescription className="text-sm text-muted-foreground">They will be removed from this album and from storage. This cannot be undone.</AlertDialogDescription>
+            <AlertDialogTitle className="hp-serif text-2xl font-semibold">Delete {confirmPhotos?.length} {confirmPhotos?.length === 1 ? "item" : "items"}?</AlertDialogTitle>
+            <AlertDialogDescription className="text-sm text-[#f3e9d8]/55">They will be removed from this album and from storage. This cannot be undone.</AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter className="mt-4 flex gap-3">
-            <AlertDialogCancel className="h-11 flex-1 rounded-xl border-white/10 font-bold text-white hover:bg-[#222]">Cancel</AlertDialogCancel>
-            <AlertDialogAction onClick={removePhotos} className="h-11 flex-1 rounded-xl bg-destructive font-bold text-white hover:bg-destructive/90">Delete</AlertDialogAction>
+            <AlertDialogCancel className="h-11 flex-1 rounded-full border-[#d8b46a]/30 bg-transparent font-medium text-[#f3e9d8] hover:bg-[#d8b46a]/10">Cancel</AlertDialogCancel>
+            <AlertDialogAction onClick={removePhotos} className="h-11 flex-1 rounded-full bg-destructive font-medium text-white hover:bg-destructive/90">Delete</AlertDialogAction>
           </AlertDialogFooter>
         </AlertDialogContent>
       </AlertDialog>

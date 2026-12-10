@@ -2,7 +2,7 @@
 
 import {
   Phone, Camera, Play, Aperture, ArrowRight, ArrowLeft, ChevronLeft, ChevronRight,
-  Image as ImageIcon, Video, Grid, X, Mail, Sparkles, MessageCircle, ArrowUp, CalendarCheck, Images,
+  Image as ImageIcon, Video, Grid, X, Mail, Sparkles, MessageCircle, ArrowUp, CalendarCheck, Images, Menu, Quote,
 } from "lucide-react";
 import Link from "next/link";
 import { Button } from "@/components/ui/button";
@@ -26,6 +26,14 @@ const sortAlbums = (a: any, b: any) =>
   (a.order ?? 1e9) - (b.order ?? 1e9) || String(a.createdAt || "").localeCompare(String(b.createdAt || ""));
 
 const GRAIN = `url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='160' height='160'><filter id='n'><feTurbulence type='fractalNoise' baseFrequency='.9' numOctaves='2' stitchTiles='stitch'/></filter><rect width='100%' height='100%' filter='url(%23n)' opacity='.6'/></svg>")`;
+
+const NAV_IDS = ["home", "gallery", "about", "contact"];
+const NAV_LINKS = [
+  { href: "#home", label: "Home" },
+  { href: "#gallery", label: "Portfolio" },
+  { href: "#about", label: "About" },
+  { href: "#contact", label: "Contact" },
+];
 
 function Reveal({ children, className = "", delay = 0 }: { children: ReactNode; className?: string; delay?: number }) {
   const ref = useRef<HTMLDivElement | null>(null);
@@ -77,6 +85,187 @@ const Ornament = () => (
   </div>
 );
 
+/* ───────── PREMIUM ADD-ONS ───────── */
+
+// Numbers count up once when they scroll into view. Works with "5+", "200+", "100%".
+function CountUp({ value, duration = 1800 }: { value: string | number; duration?: number }) {
+  const text = String(value);
+  const match = text.match(/^(\D*)(\d+(?:\.\d+)?)(.*)$/);
+  const ref = useRef<HTMLSpanElement | null>(null);
+  const [n, setN] = useState(0);
+  useEffect(() => {
+    if (!match || !ref.current) return;
+    const target = parseFloat(match[2]);
+    if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) { setN(target); return; }
+    const io = new IntersectionObserver(([e]) => {
+      if (!e.isIntersecting) return;
+      io.disconnect();
+      const t0 = performance.now();
+      const tick = (t: number) => {
+        const p = Math.min(1, (t - t0) / duration);
+        setN(target * (1 - Math.pow(1 - p, 4)));
+        if (p < 1) requestAnimationFrame(tick);
+      };
+      requestAnimationFrame(tick);
+    }, { threshold: 0.4 });
+    io.observe(ref.current);
+    return () => io.disconnect();
+  }, [text, duration]); // eslint-disable-line react-hooks/exhaustive-deps
+  if (!match) return <>{text}</>;
+  return <span ref={ref}>{match[1]}{Math.round(n)}{match[3]}</span>;
+}
+
+// Hero name appears letter by letter.
+function SplitName({ text }: { text: string }) {
+  return (
+    <span aria-label={text} className="inline-block">
+      {Array.from(text).map((ch, i) => (
+        <span key={i} aria-hidden className="hp-letter inline-block" style={{ animationDelay: `${0.7 + i * 0.045}s` }}>
+          {ch === " " ? "\u00A0" : ch}
+        </span>
+      ))}
+    </span>
+  );
+}
+
+// Gold ring that follows the mouse on desktop; grows over links and buttons.
+function CursorGlow() {
+  const ring = useRef<HTMLDivElement | null>(null);
+  useEffect(() => {
+    if (!window.matchMedia("(hover: hover) and (pointer: fine)").matches) return;
+    let x = 0, y = 0, cx = 0, cy = 0, raf = 0, big = false;
+    const move = (e: MouseEvent) => { x = e.clientX; y = e.clientY; big = !!(e.target as HTMLElement)?.closest("a,button"); };
+    const loop = () => {
+      cx += (x - cx) * 0.16; cy += (y - cy) * 0.16;
+      if (ring.current) ring.current.style.transform = `translate3d(${cx - 20}px,${cy - 20}px,0) scale(${big ? 1.9 : 1})`;
+      raf = requestAnimationFrame(loop);
+    };
+    window.addEventListener("mousemove", move);
+    raf = requestAnimationFrame(loop);
+    return () => { window.removeEventListener("mousemove", move); cancelAnimationFrame(raf); };
+  }, []);
+  return (
+    <div ref={ring} aria-hidden
+      className="pointer-events-none fixed left-0 top-0 z-[300] hidden h-10 w-10 rounded-full border border-[#d8b46a]/70 mix-blend-difference md:block" />
+  );
+}
+
+// CTA buttons lean slightly toward the cursor.
+function Magnetic({ children, strength = 0.25 }: { children: ReactNode; strength?: number }) {
+  const ref = useRef<HTMLDivElement | null>(null);
+  return (
+    <div ref={ref} className="inline-block transition-transform duration-300 ease-out"
+      onMouseMove={(e) => {
+        const el = ref.current; if (!el) return;
+        const r = el.getBoundingClientRect();
+        el.style.transform = `translate(${(e.clientX - r.left - r.width / 2) * strength}px,${(e.clientY - r.top - r.height / 2) * strength}px)`;
+      }}
+      onMouseLeave={() => { if (ref.current) ref.current.style.transform = ""; }}>
+      {children}
+    </div>
+  );
+}
+
+// Which section is on screen, for the nav highlight.
+function useScrollSpy(ids: string[], ready: boolean) {
+  const [active, setActive] = useState(ids[0]);
+  useEffect(() => {
+    if (!ready) return;
+    const els = ids.map((id) => document.getElementById(id)).filter(Boolean) as HTMLElement[];
+    const io = new IntersectionObserver(
+      (entries) => entries.forEach((e) => e.isIntersecting && setActive(e.target.id)),
+      { rootMargin: "-45% 0px -50% 0px" }
+    );
+    els.forEach((el) => io.observe(el));
+    return () => io.disconnect();
+  }, [ids.join("|"), ready]); // eslint-disable-line react-hooks/exhaustive-deps
+  return active;
+}
+
+// Phone menu.
+function MobileMenu({ links, whatsappHref }: { links: { href: string; label: string }[]; whatsappHref: string }) {
+  const [open, setOpen] = useState(false);
+  useEffect(() => {
+    document.body.style.overflow = open ? "hidden" : "";
+    return () => { document.body.style.overflow = ""; };
+  }, [open]);
+  return (
+    <div className="md:hidden">
+      <button onClick={() => setOpen(true)} aria-label="Open menu"
+        className="flex h-11 w-11 items-center justify-center rounded-full border border-[#d8b46a]/40 bg-[#12080d]/50 text-[#d8b46a] backdrop-blur">
+        <Menu className="h-5 w-5" />
+      </button>
+      <div className={`fixed inset-0 z-[120] bg-[#12080d]/95 backdrop-blur-2xl transition-all duration-500 ${open ? "visible opacity-100" : "invisible opacity-0"}`}>
+        <button onClick={() => setOpen(false)} aria-label="Close menu"
+          className="absolute right-5 top-5 flex h-11 w-11 items-center justify-center rounded-full border border-[#f3e9d8]/20 text-[#f3e9d8]">
+          <X className="h-5 w-5" />
+        </button>
+        <nav className="flex h-full flex-col items-center justify-center gap-8">
+          {links.map((l, i) => (
+            <a key={l.href} href={l.href} onClick={() => setOpen(false)}
+              style={{ transitionDelay: open ? `${120 + i * 70}ms` : "0ms" }}
+              className={`hp-serif text-5xl font-semibold text-[#f3e9d8] transition-all duration-700 ${open ? "translate-y-0 opacity-100" : "translate-y-6 opacity-0"}`}>
+              {l.label}
+            </a>
+          ))}
+          <a href={whatsappHref} target="_blank" rel="noopener noreferrer"
+            className="mt-4 rounded-full bg-gradient-to-r from-[#e6c987] to-[#c79c4d] px-9 py-4 font-medium text-[#1d0f17]">
+            Book a shoot
+          </a>
+        </nav>
+      </div>
+    </div>
+  );
+}
+
+// Opening curtain: two panels slide apart after "Enter the portfolio".
+function Curtain() {
+  const [gone, setGone] = useState(false);
+  useEffect(() => { const t = setTimeout(() => setGone(true), 1700); return () => clearTimeout(t); }, []);
+  if (gone) return null;
+  return (
+    <div aria-hidden className="pointer-events-none fixed inset-0 z-[250] flex">
+      <div className="hp-curtain-l h-full w-1/2 bg-[#12080d]" />
+      <div className="hp-curtain-r h-full w-1/2 bg-[#12080d]" />
+    </div>
+  );
+}
+
+// Client words. Shows only when the admin adds testimonials: [{ name, event, text }].
+function Testimonials({ items }: { items?: { name: string; event?: string; text: string }[] }) {
+  const list = Array.isArray(items) ? items.filter((t) => t?.text) : [];
+  const [i, setI] = useState(0);
+  useEffect(() => {
+    if (list.length < 2) return;
+    const id = setInterval(() => setI((c) => (c + 1) % list.length), 7000);
+    return () => clearInterval(id);
+  }, [list.length]);
+  if (!list.length) return null;
+  return (
+    <section className="px-5 py-24 md:px-10 md:py-32">
+      <div className="mx-auto max-w-4xl text-center">
+        <Quote className="mx-auto h-9 w-9 text-[#d8b46a]/70" />
+        <div className="relative mt-8 min-h-[260px] md:min-h-[220px]">
+          {list.map((t, k) => (
+            <figure key={k} className={`absolute inset-0 transition-all duration-1000 ${k === i ? "translate-y-0 opacity-100" : "pointer-events-none translate-y-4 opacity-0"}`}>
+              <blockquote className="hp-serif text-3xl italic leading-snug text-[#f3e9d8] md:text-5xl">{t.text}</blockquote>
+              <figcaption className="mt-8 text-sm text-[#d8b46a]">{t.name}{t.event ? `, ${t.event}` : ""}</figcaption>
+            </figure>
+          ))}
+        </div>
+        {list.length > 1 && (
+          <div className="mt-6 flex justify-center gap-2">
+            {list.map((_, k) => (
+              <button key={k} onClick={() => setI(k)} aria-label={`Show review ${k + 1}`}
+                className={`h-1.5 rounded-full transition-all duration-500 ${k === i ? "w-10 bg-[#d8b46a]" : "w-4 bg-[#f3e9d8]/30"}`} />
+            ))}
+          </div>
+        )}
+      </div>
+    </section>
+  );
+}
+
 export default function HafashMasterPortfolio() {
   const firestore = useFirestore();
 
@@ -100,6 +289,8 @@ export default function HafashMasterPortfolio() {
   const [showcase, setShowcase] = useState<{ thumb: string; full: string }[]>([]);
   const [badSlides, setBadSlides] = useState<string[]>([]);
   const [slide, setSlide] = useState(0);
+
+  const activeSection = useScrollSpy(NAV_IDS, hasEntered && !activeAlbum);
 
   const dataRef = useMemo(() => (firestore ? doc(firestore, "portfolio_data", "master") : null), [firestore]);
   const { data: basicData } = useDoc(dataRef);
@@ -520,15 +711,30 @@ export default function HafashMasterPortfolio() {
         @keyframes hpSpin { to { transform: rotate(360deg); } }
         @keyframes hpKen { from { transform: scale(1.02); } to { transform: scale(1.14) translate(-1%, -1%); } }
         @keyframes hpMarq { to { transform: translateX(-50%); } }
+        @keyframes hpLetter { to { opacity: 1; transform: none; } }
+        @keyframes hpCurL { to { transform: translateX(-101%); } }
+        @keyframes hpCurR { to { transform: translateX(101%); } }
+        @keyframes hpShim { to { background-position: -200% 0; } }
         .hp-marquee { display: flex; width: max-content; gap: 1rem; animation: hpMarq 70s linear infinite; }
         .hp-marquee.rev { animation-direction: reverse; animation-duration: 85s; }
         .hp-marq-wrap:hover .hp-marquee { animation-play-state: paused; }
         .hp-fade { animation: hpFade .8s ease-out both; }
         .hp-gold-text { background: linear-gradient(120deg,#f1dba3,#d8b46a 45%,#b98b3e); -webkit-background-clip: text; background-clip: text; color: transparent; }
+        .hp-shimmer { background: linear-gradient(110deg,#b98b3e,#f1dba3,#d8b46a,#f1dba3,#b98b3e); background-size: 200% 100%; -webkit-background-clip: text; background-clip: text; color: transparent; animation: hpShim 6s linear infinite; }
+        .hp-letter { opacity: 0; transform: translateY(40px) rotate(3deg); animation: hpLetter 1s cubic-bezier(.2,.7,.2,1) forwards; }
+        .hp-curtain-l { animation: hpCurL 1.3s .15s cubic-bezier(.77,0,.18,1) forwards; }
+        .hp-curtain-r { animation: hpCurR 1.3s .15s cubic-bezier(.77,0,.18,1) forwards; }
         .hp-scroll::-webkit-scrollbar { height: 4px; }
         .hp-scroll::-webkit-scrollbar-thumb { background: rgba(216,180,106,.5); border-radius: 20px; }
-        @media (prefers-reduced-motion: reduce) { .hp-fade, .hp-marquee { animation: none; } }
+        @media (hover: hover) and (pointer: fine) { body { cursor: auto; } }
+        @media (prefers-reduced-motion: reduce) {
+          .hp-fade, .hp-marquee, .hp-shimmer, .hp-curtain-l, .hp-curtain-r { animation: none; }
+          .hp-letter { opacity: 1; transform: none; animation: none; }
+        }
       `}</style>
+
+      <Curtain />
+      <CursorGlow />
 
       {/* ambient background */}
       <div className="pointer-events-none fixed inset-0 z-0">
@@ -549,19 +755,26 @@ export default function HafashMasterPortfolio() {
           <div className="mx-auto flex max-w-[1500px] items-center justify-between px-5 md:px-10">
             <button onClick={() => (activeAlbum ? backToAllAlbums() : window.scrollTo({ top: 0, behavior: "smooth" }))} className="flex items-center gap-3">
               <img src="/hafash-logo.png" alt="Hafash" className="h-10 w-10 object-contain md:h-11 md:w-11" />
-              <span className="hp-serif text-2xl font-semibold tracking-wide md:text-[1.7rem]">Hafash <span className="hp-gold-text italic">Production</span></span>
+              <span className="hp-serif text-2xl font-semibold tracking-wide md:text-[1.7rem]">Hafash <span className="hp-shimmer italic">Production</span></span>
             </button>
 
             <div className="hidden items-center gap-9 text-sm text-[#f3e9d8]/70 md:flex">
-              <Link href="#home" className="transition hover:text-[#d8b46a]">Home</Link>
-              <Link href="#gallery" className="transition hover:text-[#d8b46a]">Portfolio</Link>
-              <Link href="#about" className="transition hover:text-[#d8b46a]">About</Link>
-              <Link href="#contact" className="transition hover:text-[#d8b46a]">Contact</Link>
+              {NAV_LINKS.map((l) => {
+                const on = !activeAlbum && activeSection === l.href.slice(1);
+                return (
+                  <Link key={l.href} href={l.href} className={`relative py-1 transition hover:text-[#d8b46a] ${on ? "text-[#d8b46a]" : ""}`}>
+                    {l.label}
+                    <span className={`absolute inset-x-0 -bottom-0.5 h-px origin-left bg-[#d8b46a] transition-transform duration-500 ${on ? "scale-x-100" : "scale-x-0"}`} />
+                  </Link>
+                );
+              })}
               <a href={`https://wa.me/${whatsappNumber}`} target="_blank" rel="noopener noreferrer"
                 className="rounded-full border border-[#d8b46a]/50 px-5 py-2 text-[#d8b46a] transition hover:bg-[#d8b46a] hover:text-[#1d0f17]">
                 Book a shoot
               </a>
             </div>
+
+            <MobileMenu links={NAV_LINKS} whatsappHref={`https://wa.me/${whatsappNumber}`} />
           </div>
         </nav>
 
@@ -588,20 +801,22 @@ export default function HafashMasterPortfolio() {
               <div className="pointer-events-none absolute inset-4 rounded-[2rem] border border-[#d8b46a]/20 md:inset-8" />
 
               <div className="relative mx-auto w-full max-w-[1500px] px-6 pb-44 pt-40 md:px-14 md:pb-48">
-                <div className="hp-fade max-w-3xl">
-                  <p className="mb-5 flex items-center gap-4 text-sm text-[#e6c987]">
+                <div className="max-w-3xl">
+                  <p className="hp-fade mb-5 flex items-center gap-4 text-sm text-[#e6c987]" style={{ animationDelay: "1.2s" }}>
                     <span className="h-px w-12 bg-[#d8b46a]" /> Wedding and event photographer
                   </p>
                   <h1 className="hp-serif text-[4.2rem] font-semibold leading-[0.92] drop-shadow-[0_10px_40px_rgba(0,0,0,0.6)] sm:text-8xl lg:text-[9.5rem]">
-                    {ownerName}
+                    <SplitName text={ownerName} />
                   </h1>
-                  <p className="hp-serif mt-7 max-w-xl text-xl italic leading-relaxed text-[#f3e9d8]/80 md:text-3xl">{bioText}</p>
-                  <div className="mt-10 flex flex-col gap-4 sm:flex-row">
-                    <a href={`https://wa.me/${whatsappNumber}`} target="_blank" rel="noopener noreferrer">
-                      <Button className="h-14 w-full rounded-full bg-gradient-to-r from-[#e6c987] to-[#c79c4d] px-9 font-medium text-[#1d0f17] shadow-[0_16px_44px_rgba(216,180,106,0.35)] transition hover:scale-[1.03] sm:w-auto">
-                        <Phone className="mr-2 h-4 w-4" /> Book your shoot
-                      </Button>
-                    </a>
+                  <p className="hp-serif hp-fade mt-7 max-w-xl text-xl italic leading-relaxed text-[#f3e9d8]/80 md:text-3xl" style={{ animationDelay: "1.6s" }}>{bioText}</p>
+                  <div className="hp-fade mt-10 flex flex-col gap-4 sm:flex-row" style={{ animationDelay: "2s" }}>
+                    <Magnetic>
+                      <a href={`https://wa.me/${whatsappNumber}`} target="_blank" rel="noopener noreferrer" className="block">
+                        <Button className="h-14 w-full rounded-full bg-gradient-to-r from-[#e6c987] to-[#c79c4d] px-9 font-medium text-[#1d0f17] shadow-[0_16px_44px_rgba(216,180,106,0.35)] transition hover:scale-[1.03] sm:w-auto">
+                          <Phone className="mr-2 h-4 w-4" /> Book your shoot
+                        </Button>
+                      </a>
+                    </Magnetic>
                     <Link href="#gallery">
                       <Button variant="outline" className="h-14 w-full rounded-full border-[#f3e9d8]/30 bg-[#12080d]/30 px-9 font-medium text-[#f3e9d8] backdrop-blur hover:bg-[#f3e9d8]/10 sm:w-auto">
                         View portfolio
@@ -618,7 +833,7 @@ export default function HafashMasterPortfolio() {
                     {stats.map(({ icon: Icon, value, label }) => (
                       <div key={label} className="px-3 text-center md:px-6 md:text-left">
                         <Icon className="mx-auto mb-1 h-4 w-4 text-[#d8b46a] md:mx-0" />
-                        <dt className="hp-serif hp-gold-text text-3xl font-semibold md:text-4xl">{value}</dt>
+                        <dt className="hp-serif hp-gold-text text-3xl font-semibold md:text-4xl"><CountUp value={value} /></dt>
                         <dd className="mt-0.5 text-[11px] leading-snug text-[#f3e9d8]/60 md:text-xs">{label}</dd>
                       </div>
                     ))}
@@ -835,6 +1050,9 @@ export default function HafashMasterPortfolio() {
           </section>
         )}
 
+        {/* TESTIMONIALS (only when added in admin: basicData.testimonials) */}
+        {!activeAlbum && <Testimonials items={basicData?.testimonials} />}
+
         {/* ABOUT */}
         <section id="about" className="border-t border-[#d8b46a]/10 bg-[#1d0f17]/60 px-5 py-24 backdrop-blur-sm md:px-10 md:py-32">
           <div className="mx-auto grid max-w-5xl items-center gap-12 md:grid-cols-[0.8fr_1.2fr] md:gap-20">
@@ -858,11 +1076,13 @@ export default function HafashMasterPortfolio() {
             <h2 className="hp-serif relative text-5xl font-semibold md:text-6xl">Let's plan your day</h2>
             <p className="relative mx-auto mt-5 max-w-lg text-lg text-[#f3e9d8]/65">Tell me the date and the type of event. I will reply with availability and packages.</p>
             <div className="relative mt-10 flex flex-col items-center justify-center gap-4 sm:flex-row">
-              <a href={`https://wa.me/${whatsappNumber}`} target="_blank" rel="noopener noreferrer">
-                <Button className="h-14 rounded-full bg-gradient-to-r from-[#e6c987] to-[#c79c4d] px-9 font-medium text-[#1d0f17] shadow-[0_16px_44px_rgba(216,180,106,0.3)] hover:scale-[1.03]">
-                  <Phone className="mr-2 h-5 w-5" /> Message on WhatsApp
-                </Button>
-              </a>
+              <Magnetic>
+                <a href={`https://wa.me/${whatsappNumber}`} target="_blank" rel="noopener noreferrer">
+                  <Button className="h-14 rounded-full bg-gradient-to-r from-[#e6c987] to-[#c79c4d] px-9 font-medium text-[#1d0f17] shadow-[0_16px_44px_rgba(216,180,106,0.3)] hover:scale-[1.03]">
+                    <Phone className="mr-2 h-5 w-5" /> Message on WhatsApp
+                  </Button>
+                </a>
+              </Magnetic>
               <a href={`mailto:${contactEmail}`}>
                 <Button variant="outline" className="h-14 rounded-full border-[#f3e9d8]/25 bg-transparent px-9 font-medium text-[#f3e9d8] hover:bg-[#f3e9d8]/10">
                   <Mail className="mr-2 h-5 w-5" /> Send an email
@@ -936,7 +1156,7 @@ export default function HafashMasterPortfolio() {
               ) : (
                 <img key={selectedImage} src={selectedImage} alt="Portfolio photo, full size"
                   onError={() => closeLightbox()}
-                  className="pointer-events-none max-h-[78vh] max-w-full select-none rounded-2xl object-contain shadow-[0_0_120px_rgba(0,0,0,0.8)] ring-1 ring-[#d8b46a]/20" />
+                  className="hp-fade pointer-events-none max-h-[78vh] max-w-full select-none rounded-2xl object-contain shadow-[0_0_120px_rgba(0,0,0,0.8)] ring-1 ring-[#d8b46a]/20" />
               )}
             </div>
 

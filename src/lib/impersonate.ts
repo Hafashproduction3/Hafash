@@ -2,11 +2,22 @@ import { getAuth, signInWithCustomToken } from 'firebase/auth';
 
 export async function impersonateUser(targetUserId: string, adminId: string) {
   try {
-    // Backend se target user ka token mangwayen
+    const auth = getAuth();
+    const currentUser = auth.currentUser;
+
+    if (!currentUser || currentUser.uid !== adminId) {
+      throw new Error('Admin session not found');
+    }
+
+    const originalToken = await currentUser.getIdToken(true);
+
     const res = await fetch('/api/admin/impersonate', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ targetUserId, adminId }),
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${originalToken}`,
+      },
+      body: JSON.stringify({ targetUserId, action: 'start' }),
     });
 
     const data = await res.json();
@@ -15,15 +26,12 @@ export async function impersonateUser(targetUserId: string, adminId: string) {
       throw new Error(data.error || 'Failed to generate token');
     }
 
-    // Firebase client SDK se login karein
-    const auth = getAuth();
+    sessionStorage.setItem('impersonating', 'true');
+    sessionStorage.setItem('adminId', currentUser.uid);
+    sessionStorage.setItem('adminOriginalToken', originalToken);
+
     await signInWithCustomToken(auth, data.token);
 
-    // Session storage mein save karein ke yeh impersonation hai (taake wapas ja sakein)
-    sessionStorage.setItem('impersonating', 'true');
-    sessionStorage.setItem('adminId', adminId);
-
-    // Target user ke dashboard par redirect karein
     window.location.href = '/dashboard';
   } catch (error) {
     console.error('Impersonation failed:', error);
@@ -34,29 +42,37 @@ export async function impersonateUser(targetUserId: string, adminId: string) {
 export async function stopImpersonating() {
   try {
     const adminId = sessionStorage.getItem('adminId');
-    if (!adminId) throw new Error("Admin ID not found in session");
+    const originalToken = sessionStorage.getItem('adminOriginalToken');
 
-    // Backend se admin ka token mangwayen
+    if (!adminId || !originalToken) {
+      throw new Error('Original admin session not found');
+    }
+
     const res = await fetch('/api/admin/impersonate', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ targetUserId: adminId, adminId: adminId }), 
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${originalToken}`,
+      },
+      body: JSON.stringify({ targetUserId: adminId, action: 'stop' }),
     });
 
     const data = await res.json();
-    if (!res.ok) throw new Error(data.error);
+
+    if (!res.ok) {
+      throw new Error(data.error || 'Failed to restore admin');
+    }
 
     const auth = getAuth();
     await signInWithCustomToken(auth, data.token);
 
-    // Session clear karein
     sessionStorage.removeItem('impersonating');
     sessionStorage.removeItem('adminId');
+    sessionStorage.removeItem('adminOriginalToken');
 
-    // Wapas Admin panel par bhej dein
     window.location.href = '/admin/users';
   } catch (error) {
     console.error('Stop impersonation failed:', error);
-    alert('Failed to return to admin. Please logout and login manually.');
+    alert('Admin session restore nahi ho saka. Dobara admin login karein.');
   }
 }
