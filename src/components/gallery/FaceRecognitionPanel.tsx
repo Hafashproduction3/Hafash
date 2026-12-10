@@ -7,6 +7,7 @@ import {
   useRef,
   useState,
   type ChangeEvent,
+  type DragEvent,
 } from 'react';
 import { createPortal } from 'react-dom';
 import {
@@ -24,7 +25,7 @@ import {
   type QuerySnapshot,
 } from 'firebase/firestore';
 import {
-  Camera,
+  Check,
   ChevronLeft,
   ChevronRight,
   Download,
@@ -52,6 +53,7 @@ type Props = {
   // Tells the page how many photos were found (for a badge on the button).
   onCountChange?: (count: number) => void;
   // false for galleries where download is off or a watermark is on.
+  // Also controls the Save / Download all buttons of this panel.
   canOpenOriginal?: boolean;
   requireConsent?: boolean;
   prewarm?: boolean;
@@ -150,6 +152,12 @@ type IndexJob = {
 
 type Releasable = { width: number; height: number };
 
+// One face found in an uploaded photo (the picker shows its crop).
+type FaceChoice = { id: string; crop: string; embedding: Float32Array; area: number };
+type ChooseItem = { thumb: string; faces: FaceChoice[]; picked: string | null };
+type ChooseState = { items: ChooseItem[]; auto: FaceChoice[]; note: string };
+type DownloadState = { done: number; total: number; label: string };
+
 declare global {
   interface Window {
     Human?: { Human?: new (config: Record<string, unknown>) => HumanApi };
@@ -172,28 +180,34 @@ const PAGE_SHOWN = 36;
 const LIVE_PUBLISH_MS = 150;
 const DETECT_TIMEOUT_MS = 20_000;
 
-/* ---- Matching strictness (tune on real faces; every value is a similarity 0..1) ----
+/* ---- Matching (tune on real faces; every value is a similarity 0..1) ----
  *
- * How a photo becomes "yours":
- *  1. Every real face in the gallery is compared with your selfie(s): "direct" score.
- *  2. Neighbour check: a face is also judged by the SAME person's other faces in the
- *     gallery (its nearest neighbours). A brother, a parent or a look-alike resembles
- *     you a little, but his other photos do not resemble you at all, so he drops out.
- *     Your own faces support each other and stay.
- *  3. Only faces that reach the adaptive threshold (it follows how well YOUR best
- *     faces score) are "found". If even the best face is weak, nothing is "found".
+ *  1. Every real face of the gallery is compared with the uploaded face(s): "direct".
+ *     Only the FACE counts, so clothes, hair style or background do not matter.
+ *  2. Neighbour check (only for borderline faces): the same person's other faces in
+ *     the gallery vouch for a face. If they match you too, a face that is a little
+ *     below the line is lifted (side views, far away). If they clearly do NOT match
+ *     you, the face is a look-alike and is pushed down. Faces with too few
+ *     neighbours are judged by their direct score alone, never punished.
+ *  3. The owner can switch Looser / Balanced / Stricter in Photographer tools.
  */
-const SURE_SCORE = 0.8; // this close to the selfie: always yours
-const FOUND_MIN = 0.62; // the best match must reach this, otherwise nothing is "found"
-const DIRECT_MIN = 0.62; // a face below this direct score is never "found"
-const FINAL_MIN = 0.68; // lowest combined (direct + neighbours) score that counts
-const FINAL_GAP = 0.06; // threshold = (average of your 5 best faces) - this gap
-const NEIGH_SIM = 0.5; // two faces this similar count as "the same person" neighbours
-const NEIGH_K = 6; // how many neighbours are asked
-const SINGLE_PENALTY = 0.04; // a face with no neighbours must match the selfie more clearly
+const SURE_SCORE = 0.8; // this close to the photo: always yours
+const FOUND_MIN = 0.6; // the best face must reach this, otherwise nothing is "found"
+const FINAL_MIN = 0.6; // lowest score (after the neighbour check) that counts as found
+const LIFT_FROM = 0.54; // faces below this direct score are never lifted
 const MAYBE_MIN = 0.47; // below this a face is ignored completely
-const MIN_GALLERY_SCORE = 0.6; // detector confidence: lower = probably not a real face (cake, pattern)
-const SELFIE_AGREE = 0.45; // extra selfies must look like the first one
+const STRONG_SKIP = 0.72; // this clear faces need no neighbour check
+const NEIGH_SIM = 0.5; // two faces this similar count as "the same person"
+const NEIGH_K = 6; // how many neighbours are asked
+const NEIGH_MIN = 3; // fewer neighbours than this = no verdict
+const SUPPORT_OK = 0.5; // neighbours this good lift a borderline face
+const SUPPORT_LOW = 0.38; // neighbours this bad = look-alike
+const LIFT = 0.05;
+const LOOKALIKE_PENALTY = 0.08;
+const MAX_VERDICTS = 400; // neighbour checks per search (keeps big galleries fast)
+const MIN_GALLERY_SCORE = 0.6; // detector confidence: lower = probably not a real face
+const SELFIE_AGREE = 0.45; // extra photos must look like the first one
+const STRICT_STEP = 0.03; // Looser / Stricter moves every threshold by this much
 
 // Small / blurry faces are less reliable, so they must match more clearly.
 const MIN_FACE_REL = 0.02; // face smaller than this (vs the longest side) is ignored
@@ -202,13 +216,18 @@ const TINY_FACE_EXTRA = 0.1;
 const SMALL_FACE_REL = 0.05;
 const SMALL_FACE_EXTRA = 0.05;
 
+// Uploaded photo: faces smaller than this are background people.
+const SELFIE_MIN_REL = 0.06;
+// The biggest face wins automatically when it is this much bigger than the next one.
+const SELFIE_DOMINANT = 2.2;
+
 const MIN_USABLE_SIDE = 800;
 const PHOTO_LIST_MAX_AGE_MS = 30_000;
 
 const MAX_CACHED_GALLERIES = 2;
 const MAX_CACHED_FACES = 20000;
 
-type Tuning = { ahead: number; fastSide: number };
+type Tuning = { ahead: number; fastSide: number; zipBytes: number };
 
 function getTuning(): Tuning {
   const nav =
@@ -221,7 +240,10 @@ function getTuning(): Tuning {
     ((nav.deviceMemory !== undefined && nav.deviceMemory <= 4) ||
       /Android|iPhone|iPad|Mobile/i.test(nav.userAgent));
 
-  return lowEnd ? { ahead: 2, fastSide: 896 } : { ahead: 4, fastSide: 960 };
+  // zipBytes: one zip file is closed once it holds about this much (memory safety).
+  return lowEnd
+    ? { ahead: 2, fastSide: 896, zipBytes: 200 * 1024 * 1024 }
+    : { ahead: 4, fastSide: 960, zipBytes: 700 * 1024 * 1024 };
 }
 
 /* -------------------------------------------------------------------------- */
@@ -547,14 +569,15 @@ function getHuman(): Promise<HumanApi> {
 
       let lastError: unknown = null;
 
+      // Phones and low-memory devices try the CPU first (WebGL can crash there).
       const nav = navigator as Navigator & { deviceMemory?: number };
-const lowMemoryMobile =
-  /Android|iPhone|iPad|iPod/i.test(nav.userAgent) ||
-  (nav.deviceMemory !== undefined && nav.deviceMemory <= 4);
+      const lowMemoryMobile =
+        /Android|iPhone|iPad|iPod/i.test(nav.userAgent) ||
+        (nav.deviceMemory !== undefined && nav.deviceMemory <= 4);
 
-const backends = lowMemoryMobile ? ['cpu', 'webgl'] : ['webgl', 'cpu'];
+      const backends = lowMemoryMobile ? ['cpu', 'webgl'] : ['webgl', 'cpu'];
 
-for (const backend of backends) {
+      for (const backend of backends) {
         try {
           const human = new HumanCtor(humanConfig(backend, detectorModel));
           await human.load();
@@ -629,6 +652,177 @@ function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
       }
     );
   });
+}
+
+// Small round picture of one face (used by the "which one is you?" picker and chips).
+function cropFaceUrl(canvas: HTMLCanvasElement, box: Box, size = 120): string {
+  try {
+    const [x, y, w, h] = box;
+    const side = Math.max(8, Math.min(Math.max(w, h) * 1.7, canvas.width, canvas.height));
+    const sx = Math.max(0, Math.min(canvas.width - side, x + w / 2 - side / 2));
+    const sy = Math.max(0, Math.min(canvas.height - side, y + h / 2 - side / 2));
+
+    const out = document.createElement('canvas');
+    out.width = size;
+    out.height = size;
+
+    const ctx = out.getContext('2d');
+    if (!ctx) return '';
+
+    ctx.imageSmoothingQuality = 'high';
+    ctx.drawImage(canvas, sx, sy, side, side, 0, 0, size, size);
+    const url = out.toDataURL('image/jpeg', 0.82);
+    out.width = 0;
+    return url;
+  } catch {
+    return '';
+  }
+}
+
+/* -------------------------------------------------------------------------- */
+/*  Downloads: one photo, or many photos as zip files                         */
+/* -------------------------------------------------------------------------- */
+
+async function fetchBlob(url: string, signal?: AbortSignal): Promise<Blob> {
+  let lastError: unknown = null;
+
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const response = await fetch(url, { mode: 'cors', credentials: 'omit', signal });
+      if (!response.ok) throw new Error(`Download failed (${response.status}).`);
+      return await response.blob();
+    } catch (error) {
+      if (isAbort(error)) throw error;
+      lastError = error;
+    }
+  }
+
+  throw lastError instanceof Error ? lastError : new Error('Download failed.');
+}
+
+function saveBlob(blob: Blob, name: string) {
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = name;
+  link.rel = 'noopener';
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 30_000);
+}
+
+function extFromType(type: string): string {
+  if (/jpe?g/i.test(type)) return '.jpg';
+  if (/png/i.test(type)) return '.png';
+  if (/webp/i.test(type)) return '.webp';
+  if (/avif/i.test(type)) return '.avif';
+  if (/heic|heif/i.test(type)) return '.heic';
+  if (/gif/i.test(type)) return '.gif';
+  return '.jpg';
+}
+
+function fileNameFor(photo: GalleryPhoto, blob: Blob): string {
+  const raw = (photo.name || 'photo').replace(/[\\/:*?"<>|]+/g, '_').trim() || 'photo';
+  return /\.[a-z0-9]{2,5}$/i.test(raw) ? raw : raw + extFromType(blob.type);
+}
+
+function uniqueName(name: string, used: Set<string>): string {
+  if (!used.has(name)) {
+    used.add(name);
+    return name;
+  }
+
+  const dot = name.lastIndexOf('.');
+  const base = dot > 0 ? name.slice(0, dot) : name;
+  const ext = dot > 0 ? name.slice(dot) : '';
+
+  for (let i = 2; ; i++) {
+    const next = `${base} (${i})${ext}`;
+    if (!used.has(next)) {
+      used.add(next);
+      return next;
+    }
+  }
+}
+
+// Zip without compression ("store"): photos are already compressed, so this is
+// the fastest option. Each zip stays far below 4 GB, so no zip64 is needed.
+const CRC_TABLE = (() => {
+  const table = new Uint32Array(256);
+  for (let n = 0; n < 256; n++) {
+    let c = n;
+    for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+    table[n] = c >>> 0;
+  }
+  return table;
+})();
+
+export function crc32(data: Uint8Array): number {
+  let c = 0xffffffff;
+  for (let i = 0; i < data.length; i++) c = CRC_TABLE[(c ^ data[i]) & 0xff] ^ (c >>> 8);
+  return (c ^ 0xffffffff) >>> 0;
+}
+
+export function buildZipBlob(files: { name: string; data: Uint8Array }[]): Blob {
+  const encoder = new TextEncoder();
+  const now = new Date();
+  const time = (now.getHours() << 11) | (now.getMinutes() << 5) | (now.getSeconds() >> 1);
+  const date = ((now.getFullYear() - 1980) << 9) | ((now.getMonth() + 1) << 5) | now.getDate();
+
+  const body: BlobPart[] = [];
+  const central: BlobPart[] = [];
+  let offset = 0;
+  let centralSize = 0;
+
+  for (const file of files) {
+    const name = encoder.encode(file.name);
+    const crc = crc32(file.data);
+    const size = file.data.length;
+
+    const local = new DataView(new ArrayBuffer(30));
+    local.setUint32(0, 0x04034b50, true);
+    local.setUint16(4, 20, true);
+    local.setUint16(6, 0x0800, true); // names are UTF-8
+    local.setUint16(8, 0, true); // stored
+    local.setUint16(10, time, true);
+    local.setUint16(12, date, true);
+    local.setUint32(14, crc, true);
+    local.setUint32(18, size, true);
+    local.setUint32(22, size, true);
+    local.setUint16(26, name.length, true);
+    local.setUint16(28, 0, true);
+
+    body.push(local.buffer, name as unknown as BlobPart, file.data as unknown as BlobPart);
+
+    const entry = new DataView(new ArrayBuffer(46));
+    entry.setUint32(0, 0x02014b50, true);
+    entry.setUint16(4, 20, true);
+    entry.setUint16(6, 20, true);
+    entry.setUint16(8, 0x0800, true);
+    entry.setUint16(10, 0, true);
+    entry.setUint16(12, time, true);
+    entry.setUint16(14, date, true);
+    entry.setUint32(16, crc, true);
+    entry.setUint32(20, size, true);
+    entry.setUint32(24, size, true);
+    entry.setUint16(28, name.length, true);
+    entry.setUint32(42, offset, true);
+
+    central.push(entry.buffer, name as unknown as BlobPart);
+
+    offset += 30 + name.length + size;
+    centralSize += 46 + name.length;
+  }
+
+  const end = new DataView(new ArrayBuffer(22));
+  end.setUint32(0, 0x06054b50, true);
+  end.setUint16(8, files.length, true);
+  end.setUint16(10, files.length, true);
+  end.setUint32(12, centralSize, true);
+  end.setUint32(16, offset, true);
+
+  return new Blob([...body, ...central, end.buffer], { type: 'application/zip' });
 }
 
 /* -------------------------------------------------------------------------- */
@@ -1384,9 +1578,9 @@ export type PhotoMatch = {
 export type MatchInfo = {
   faces: number;
   best: number; // best direct score
-  top: number; // average of the 5 best direct scores
-  floor: number; // adaptive threshold used for this search
-  anchors: number; // very sure faces used for the expanded query
+  top: number; // average of the 5 best scores
+  floor: number; // threshold used for this search
+  anchors: number; // faces accepted as "found"
 };
 
 function sizePenalty(rel: number): number {
@@ -1395,7 +1589,7 @@ function sizePenalty(rel: number): number {
   return 0;
 }
 
-// Extra selfies must look like the first one; a photo of someone else is ignored.
+// Extra photos must look like the first one; a photo of someone else is ignored.
 function consistentSelfies(list: Float32Array[], sim: Similarity) {
   if (list.length < 2) return { kept: list, dropped: 0 };
 
@@ -1410,80 +1604,107 @@ function consistentSelfies(list: Float32Array[], sim: Similarity) {
   return { kept, dropped };
 }
 
-export function matchPerson(
+// offset > 0 = stricter, offset < 0 = looser (every threshold moves together).
+// Async only so the page stays responsive on big galleries and phones.
+export async function matchPerson(
   allFaces: StoredFace[],
   selfies: Float32Array[],
-  sim: Similarity
-): { matches: PhotoMatch[]; info: MatchInfo } {
+  sim: Similarity,
+  offset = 0
+): Promise<{ matches: PhotoMatch[]; info: MatchInfo }> {
   // Detections the detector is unsure about (a cake, a pattern) never take part.
   const faces = allFaces.filter((f) => f.score >= MIN_GALLERY_SCORE);
   const n = faces.length;
   const direct = new Float32Array(n);
+  const hits: number[] = [];
 
+  // 1) Direct score. The comparison stops early for faces that are clearly a
+  //    different person, so this is fast even for tens of thousands of faces.
   for (let i = 0; i < n; i++) {
-    let best = 0;
-    for (const selfie of selfies) best = Math.max(best, sim.score(selfie, faces[i].embedding));
-    direct[i] = Math.max(0, best - sizePenalty(faces[i].rel));
+    let top = 0;
+    for (const selfie of selfies) {
+      const v = sim.atLeast(selfie, faces[i].embedding, MAYBE_MIN);
+      if (v > top) top = v;
+    }
+
+    if (top > 0) {
+      direct[i] = Math.max(0, top - sizePenalty(faces[i].rel));
+      if (direct[i] >= MAYBE_MIN) hits.push(i);
+    }
+
+    if (i % 4000 === 3999) await waitForPaint();
   }
 
-  const order = Array.from({ length: n }, (_, i) => i).sort((a, b) => direct[b] - direct[a]);
-  const best = n ? direct[order[0]] : 0;
-  const candidates = order.filter((i) => direct[i] >= MAYBE_MIN).slice(0, 700);
+  hits.sort((a, b) => direct[b] - direct[a]);
+  const candidates = hits.slice(0, 700);
+  const best = candidates.length ? direct[candidates[0]] : 0;
 
-  // Neighbours of every candidate: the most similar faces in OTHER photos
-  // (two faces of one photo are never the same person).
-  const neigh = new Map<number, { j: number; v: number }[]>();
+  // Real score of any face against the uploaded photo(s) (only needed for neighbours).
+  const rawCache = new Map<number, number>();
+  const raw = (j: number): number => {
+    const known = rawCache.get(j);
+    if (known !== undefined) return known;
 
-  for (const i of candidates) {
-    const list: { j: number; v: number }[] = [];
+    let top = 0;
+    for (const selfie of selfies) top = Math.max(top, sim.score(selfie, faces[j].embedding));
+
+    const value = Math.max(0, top - sizePenalty(faces[j].rel));
+    rawCache.set(j, value);
+    return value;
+  };
+
+  // 2) Neighbour check, only for borderline faces. A face is judged by the
+  //    faces most similar to it in OTHER photos (the same person, hopefully).
+  const lift = LIFT_FROM + offset;
+  const adjusted = new Map<number, number>();
+  const borderline = candidates.filter((i) => direct[i] < STRONG_SKIP).slice(0, MAX_VERDICTS);
+
+  let checked = 0;
+  for (const i of borderline) {
+    const near: { j: number; v: number }[] = [];
 
     for (let j = 0; j < n; j++) {
       if (j === i || faces[j].photoId === faces[i].photoId) continue;
       const v = sim.atLeast(faces[i].embedding, faces[j].embedding, NEIGH_SIM);
-      if (v > 0) list.push({ j, v });
+      if (v > 0) near.push({ j, v });
     }
 
-    list.sort((a, b) => b.v - a.v);
-    neigh.set(i, list.slice(0, NEIGH_K));
-  }
+    near.sort((a, b) => b.v - a.v);
+    const top = near.slice(0, NEIGH_K);
 
-  // Two rounds of "what do my neighbours say about me?". A face that only
-  // resembles you has neighbours that do NOT match you, so its score falls;
-  // your own faces support each other.
-  let final = Float32Array.from(direct);
-
-  for (let round = 0; round < 2; round++) {
-    const next = Float32Array.from(direct);
-
-    for (const i of candidates) {
-      const list = neigh.get(i) ?? [];
-
-      if (list.length < 2) {
-        next[i] = Math.max(0, direct[i] - SINGLE_PENALTY);
-        continue;
-      }
-
+    // Too few neighbours: no verdict, the direct score decides alone.
+    if (top.length >= NEIGH_MIN) {
       let sum = 0;
       let weight = 0;
-      for (const { j, v } of list) {
-        sum += final[j] * v;
+      for (const { j, v } of top) {
+        sum += raw(j) * v;
         weight += v;
       }
-      next[i] = 0.5 * direct[i] + 0.5 * (sum / weight);
+      const support = sum / weight;
+
+      if (support >= SUPPORT_OK && direct[i] >= lift) {
+        adjusted.set(i, direct[i] + LIFT); // vouched for by your other faces
+      } else if (support < SUPPORT_LOW && direct[i] < SURE_SCORE) {
+        adjusted.set(i, direct[i] - LOOKALIKE_PENALTY); // his other faces are not you
+      }
     }
 
-    final = next;
+    if (++checked % 12 === 0) await waitForPaint();
   }
 
-  const ranked = [...candidates].sort((a, b) => final[b] - final[a]);
-  const topFive = ranked.slice(0, 5);
-  const top = topFive.length ? topFive.reduce((s, i) => s + final[i], 0) / topFive.length : 0;
-  const floor = Math.max(FINAL_MIN, top - FINAL_GAP);
+  const fin = (i: number): number => adjusted.get(i) ?? direct[i];
+
+  // 3) Decide.
+  const foundMin = FOUND_MIN + offset;
+  const finalMin = FINAL_MIN + offset;
 
   const accepted = (i: number): boolean =>
-    best >= FOUND_MIN &&
-    direct[i] >= DIRECT_MIN &&
-    (final[i] >= floor || direct[i] >= SURE_SCORE);
+    best >= foundMin &&
+    (direct[i] >= SURE_SCORE || (direct[i] >= lift && fin(i) >= finalMin));
+
+  const ranked = [...candidates].sort((a, b) => fin(b) - fin(a));
+  const topFive = ranked.slice(0, 5);
+  const topAvg = topFive.length ? topFive.reduce((s, i) => s + fin(i), 0) / topFive.length : 0;
 
   const byPhoto = new Map<string, PhotoMatch>();
   let acceptedCount = 0;
@@ -1497,7 +1718,7 @@ export function matchPerson(
     if (!current || (tier === 'found' && current.tier !== 'found')) {
       byPhoto.set(face.photoId, {
         photoId: face.photoId,
-        score: Math.max(final[i], direct[i] >= SURE_SCORE ? direct[i] : 0),
+        score: Math.min(1, Math.max(fin(i), direct[i] >= SURE_SCORE ? direct[i] : 0)),
         tier,
         at: [face.cx, face.cy],
       });
@@ -1509,7 +1730,7 @@ export function matchPerson(
     return b.score - a.score;
   });
 
-  return { matches, info: { faces: n, best, top, floor, anchors: acceptedCount } };
+  return { matches, info: { faces: n, best, top: topAvg, floor: finalMin, anchors: acceptedCount } };
 }
 
 /* -------------------------------------------------------------------------- */
@@ -1522,12 +1743,24 @@ function ResultTile({
   item,
   muted,
   showScore,
+  selectMode,
+  selected,
+  canDownload,
+  delay,
   onOpen,
+  onToggle,
+  onDownload,
 }: {
   item: GridItem;
   muted?: boolean;
   showScore: boolean;
+  selectMode: boolean;
+  selected: boolean;
+  canDownload: boolean;
+  delay: number;
   onOpen: () => void;
+  onToggle: () => void;
+  onDownload: () => void;
 }) {
   const { photo, focus, score } = item;
   const chain = useMemo(
@@ -1548,37 +1781,69 @@ function ResultTile({
   const src = chain[Math.min(step, chain.length - 1)];
 
   return (
-    <button
-      type="button"
-      onClick={onOpen}
-      className={`group relative aspect-[4/5] overflow-hidden rounded-2xl bg-white/[0.04] ring-1 ring-white/10 transition duration-300 hover:-translate-y-0.5 hover:ring-primary/60 hover:shadow-[0_18px_40px_rgba(0,0,0,0.5)] focus:outline-none focus-visible:ring-2 focus-visible:ring-primary ${
-        muted ? 'opacity-80' : ''
-      }`}
+    <div
+      className={`fm-in group relative aspect-[4/5] overflow-hidden rounded-2xl bg-white/[0.04] ring-1 transition duration-300 ${
+        selected
+          ? 'ring-2 ring-primary'
+          : 'ring-white/10 hover:-translate-y-0.5 hover:ring-primary/60 hover:shadow-[0_18px_40px_rgba(0,0,0,0.5)]'
+      } ${muted ? 'opacity-80' : ''}`}
+      style={{ animationDelay: `${delay}ms` }}
     >
       {!loaded && <span className="absolute inset-0 animate-pulse bg-white/[0.05]" />}
-      <img
-        src={src}
-        alt={photo.name}
-        loading="lazy"
-        decoding="async"
-        onLoad={() => setLoaded(true)}
-        onError={() => setStep((s) => (s < chain.length - 1 ? s + 1 : s))}
-        style={
-          focus
-            ? { objectPosition: `${Math.round(focus[0] * 100)}% ${Math.round(focus[1] * 100)}%` }
-            : undefined
-        }
-        className={`h-full w-full object-cover transition duration-500 group-hover:scale-105 ${
-          loaded ? 'opacity-100' : 'opacity-0'
-        }`}
-      />
+
+      <button
+        type="button"
+        onClick={selectMode ? onToggle : onOpen}
+        aria-label={selectMode ? `Select ${photo.name}` : `Open ${photo.name}`}
+        className="absolute inset-0 focus:outline-none focus-visible:ring-2 focus-visible:ring-primary"
+      >
+        <img
+          src={src}
+          alt={photo.name}
+          loading="lazy"
+          decoding="async"
+          onLoad={() => setLoaded(true)}
+          onError={() => setStep((s) => (s < chain.length - 1 ? s + 1 : s))}
+          style={
+            focus
+              ? { objectPosition: `${Math.round(focus[0] * 100)}% ${Math.round(focus[1] * 100)}%` }
+              : undefined
+          }
+          className={`h-full w-full object-cover transition duration-500 group-hover:scale-105 ${
+            loaded ? 'opacity-100' : 'opacity-0'
+          } ${selected ? 'scale-[1.03]' : ''}`}
+        />
+      </button>
+
       <span className="pointer-events-none absolute inset-x-0 bottom-0 h-1/3 bg-gradient-to-t from-black/60 to-transparent opacity-0 transition duration-300 group-hover:opacity-100" />
+
       {showScore && score !== undefined && (
-        <span className="absolute left-2 top-2 rounded-md bg-black/70 px-1.5 py-0.5 text-[10px] font-semibold text-white backdrop-blur">
+        <span className="pointer-events-none absolute left-2 top-2 rounded-md bg-black/70 px-1.5 py-0.5 text-[10px] font-semibold text-white backdrop-blur">
           {(score * 100).toFixed(0)}%
         </span>
       )}
-    </button>
+
+      {selectMode ? (
+        <span
+          className={`pointer-events-none absolute right-2 top-2 flex h-6 w-6 items-center justify-center rounded-full border-2 transition ${
+            selected ? 'border-primary bg-primary text-primary-foreground' : 'border-white/70 bg-black/30'
+          }`}
+        >
+          {selected && <Check className="h-3.5 w-3.5" />}
+        </span>
+      ) : (
+        canDownload && (
+          <button
+            type="button"
+            onClick={onDownload}
+            aria-label={`Save ${photo.name}`}
+            className="absolute bottom-2 right-2 flex h-9 w-9 items-center justify-center rounded-full bg-black/60 text-white opacity-100 backdrop-blur transition hover:bg-primary hover:text-primary-foreground focus:outline-none focus-visible:ring-2 focus-visible:ring-primary sm:opacity-0 sm:group-hover:opacity-100"
+          >
+            <Download className="h-4 w-4" />
+          </button>
+        )
+      )}
+    </div>
   );
 }
 
@@ -1586,12 +1851,22 @@ function ResultGrid({
   items,
   muted = false,
   isOwner,
+  selectMode,
+  selected,
+  canDownload,
   onOpen,
+  onToggle,
+  onDownload,
 }: {
   items: GridItem[];
   muted?: boolean;
   isOwner: boolean;
+  selectMode: boolean;
+  selected: Set<string>;
+  canDownload: boolean;
   onOpen: (index: number) => void;
+  onToggle: (photo: GalleryPhoto) => void;
+  onDownload: (photo: GalleryPhoto) => void;
 }) {
   const [shown, setShown] = useState(PAGE_SHOWN);
   const endRef = useRef<HTMLDivElement | null>(null);
@@ -1618,7 +1893,13 @@ function ResultGrid({
             item={item}
             muted={muted}
             showScore={isOwner}
+            selectMode={selectMode}
+            selected={selected.has(item.photo.id)}
+            canDownload={canDownload}
+            delay={Math.min(i, 12) * 35}
             onOpen={() => onOpen(i)}
+            onToggle={() => onToggle(item.photo)}
+            onDownload={() => onDownload(item.photo)}
           />
         ))}
       </div>
@@ -1658,7 +1939,8 @@ export default function FaceRecognitionPanel({
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
   const [backend, setBackend] = useState('');
-  const [selfieThumbs, setSelfieThumbs] = useState<string[]>([]);
+  const [faceChips, setFaceChips] = useState<string[]>([]);
+  const [choose, setChoose] = useState<ChooseState | null>(null);
   const [report, setReport] = useState<FieldReport | null>(null);
   const [storedCount, setStoredCount] = useState(0);
   const [showMaybe, setShowMaybe] = useState(false);
@@ -1668,6 +1950,11 @@ export default function FaceRecognitionPanel({
   const [viewer, setViewer] = useState<{ items: GridItem[]; i: number } | null>(null);
   const [syncing, setSyncing] = useState(false);
   const [pending, setPending] = useState(0);
+  const [selectMode, setSelectMode] = useState(false);
+  const [selected, setSelected] = useState<Set<string>>(() => new Set());
+  const [dl, setDl] = useState<DownloadState | null>(null);
+  const [strict, setStrict] = useState(0);
+  const [dragOver, setDragOver] = useState(false);
 
   const humanRef = useRef<HumanApi | null>(null);
   const simRef = useRef<Similarity | null>(null);
@@ -1675,7 +1962,6 @@ export default function FaceRecognitionPanel({
   const searchBusyRef = useRef(false);
   const searchCtlRef = useRef<AbortController | null>(null);
   const jobRef = useRef<IndexJob | null>(null);
-  const thumbsRef = useRef<string[]>([]);
   const lastTickRef = useRef(0);
   const prewarmedRef = useRef<string | null>(null);
   const liveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -1684,6 +1970,10 @@ export default function FaceRecognitionPanel({
   const syncingRef = useRef(false);
   const syncCtlRef = useRef<AbortController | null>(null);
   const syncedRef = useRef<string | null>(null);
+  const lastSelfiesRef = useRef<Float32Array[]>([]);
+  const strictRef = useRef(0);
+  const dlCtlRef = useRef<AbortController | null>(null);
+  const chooseRef = useRef<ChooseState | null>(null);
 
   const pushProgress = useCallback((next: Progress, force = false) => {
     const now = performance.now();
@@ -1693,11 +1983,9 @@ export default function FaceRecognitionPanel({
     }
   }, []);
 
-  const revokeThumbs = useCallback(() => {
-    thumbsRef.current.forEach((url) => URL.revokeObjectURL(url));
-    thumbsRef.current = [];
-    setSelfieThumbs([]);
-  }, []);
+  useEffect(() => {
+    chooseRef.current = choose;
+  }, [choose]);
 
   /* ------------------------------ model init ------------------------------- */
 
@@ -1781,8 +2069,9 @@ export default function FaceRecognitionPanel({
       searchCtlRef.current?.abort();
       jobRef.current?.controller.abort();
       syncCtlRef.current?.abort();
-      thumbsRef.current.forEach((url) => URL.revokeObjectURL(url));
-      thumbsRef.current = [];
+      dlCtlRef.current?.abort();
+      chooseRef.current?.items.forEach((it) => URL.revokeObjectURL(it.thumb));
+      lastSelfiesRef.current = [];
       prewarmedRef.current = null;
       if (liveTimerRef.current) {
         clearTimeout(liveTimerRef.current);
@@ -1926,7 +2215,6 @@ export default function FaceRecognitionPanel({
       storedRef.current = true;
       setStoredCount(faces.length);
       syncedRef.current = galleryId; // skip the auto "index new" run right after a full build
-      syncedRef.current = galleryId;
       setIndexState('stored');
       setStatus('Face index saved. Clients get instant results now.');
     } catch (e) {
@@ -2066,34 +2354,96 @@ export default function FaceRecognitionPanel({
 
   /* -------------------------------- search -------------------------------- */
 
-  const search = useCallback(
-    async (files: File[]) => {
+  const begin = useCallback((): AbortSignal | null => {
+    if (searchBusyRef.current) return null;
+
+    const controller = new AbortController();
+    searchCtlRef.current = controller;
+    searchBusyRef.current = true;
+
+    setBusy(true);
+    setError('');
+    setNotice('');
+    setMatches([]);
+    setInfo(null);
+    setHasSearched(false);
+    setShowMaybe(false);
+    setSelectMode(false);
+    setSelected(new Set());
+    setStatus('Reading your photo…');
+
+    return controller.signal;
+  }, []);
+
+  const end = useCallback(() => {
+    searchCtlRef.current = null;
+    searchBusyRef.current = false;
+    setBusy(false);
+  }, []);
+
+  const toMatches = useCallback((found: PhotoMatch[]): Match[] => {
+    const byId = new Map(photosRef.current.map((p) => [p.id, p]));
+    const list: Match[] = [];
+
+    for (const m of found) {
+      const photo = byId.get(m.photoId);
+      if (photo) list.push({ photo, score: m.score, tier: m.tier, focus: m.at });
+    }
+
+    return list;
+  }, []);
+
+  // All faces found in one uploaded photo, biggest first. Small background faces
+  // are ignored. `clear` = one face clearly is the subject (no question needed).
+  const analyzeFile = useCallback(
+    async (file: File, signal: AbortSignal): Promise<{ faces: FaceChoice[]; clear: boolean }> => {
       const human = humanRef.current;
+      if (!human) throw new Error('Face recognition is not ready yet.');
+
+      const url = URL.createObjectURL(file);
+      let canvas: HTMLCanvasElement | null = null;
+
+      try {
+        ({ canvas } = await loadImageCanvas(url, 640, signal));
+        let found = await withTimeout(serialDetect(human, canvas, true), DETECT_TIMEOUT_MS);
+
+        // Nothing found: look again at a bigger size before giving up.
+        if (!found.length) {
+          releaseCanvas(canvas);
+          ({ canvas } = await loadImageCanvas(url, 1100, signal));
+          found = await withTimeout(serialDetect(human, canvas, true), DETECT_TIMEOUT_MS);
+        }
+
+        if (!found.length) return { faces: [], clear: false };
+
+        const side = Math.max(canvas.width, canvas.height) || 1;
+        const big = found.filter((f) => Math.min(f.box[2], f.box[3]) / side >= SELFIE_MIN_REL);
+        const pool = [...(big.length ? big : found)].sort((a, b) => b.area - a.area).slice(0, 6);
+
+        const faces: FaceChoice[] = pool.map((f, i) => ({
+          id: String(i),
+          crop: cropFaceUrl(canvas as HTMLCanvasElement, f.box),
+          embedding: f.embedding,
+          area: f.area,
+        }));
+
+        const clear = faces.length === 1 || faces[0].area >= faces[1].area * SELFIE_DOMINANT;
+        return { faces, clear };
+      } finally {
+        URL.revokeObjectURL(url);
+        if (canvas) releaseCanvas(canvas);
+      }
+    },
+    []
+  );
+
+  // Compare the chosen face(s) with the gallery. Handles its own errors.
+  const runMatch = useCallback(
+    async (embs: Float32Array[], signal: AbortSignal, note: string) => {
       const sim = simRef.current;
-      if (!human || !sim || searchBusyRef.current || !files.length) return;
-
-      files = files.slice(0, MAX_SELFIES);
-
-      const controller = new AbortController();
-      const { signal } = controller;
-      searchCtlRef.current = controller;
-      searchBusyRef.current = true;
+      if (!sim) return;
 
       const startedAt = performance.now();
-
-      setBusy(true);
-      setError('');
-      setNotice('');
-      setMatches([]);
-      setInfo(null);
-      setHasSearched(false);
-      setShowMaybe(false);
-      setStatus('Finding you…');
-
-      revokeThumbs();
-      thumbsRef.current = files.map((file) => URL.createObjectURL(file));
-      setSelfieThumbs(thumbsRef.current);
-
       const selfies: Float32Array[] = [];
       const live = new Map<string, Match>();
       let job: IndexJob | null = null;
@@ -2114,51 +2464,28 @@ export default function FaceRecognitionPanel({
       };
 
       try {
-        // 1) Selfies -> one embedding each (the biggest face in the picture).
-        const raw: Float32Array[] = [];
-
-        for (const file of files) {
-          const url = URL.createObjectURL(file);
-          let canvas: HTMLCanvasElement | null = null;
-
-          try {
-            ({ canvas } = await loadImageCanvas(url, 640, signal));
-            const faces = await withTimeout(serialDetect(human, canvas, true), DETECT_TIMEOUT_MS);
-            if (faces.length) {
-              raw.push([...faces].sort((a, b) => b.area - a.area)[0].embedding);
-            }
-          } catch (e) {
-            if (isAbort(e)) throw e;
-            console.warn('Selfie skipped:', e);
-          } finally {
-            URL.revokeObjectURL(url);
-            if (canvas) releaseCanvas(canvas);
-          }
-        }
-
-        if (!raw.length) {
-          throw new Error('No face found. Try a clear, well-lit photo facing the camera.');
-        }
-
-        const { kept, dropped } = consistentSelfies(raw, sim);
+        const { kept, dropped } = consistentSelfies(embs, sim);
         selfies.push(...kept);
-        if (dropped > 0) {
-          setNotice(
-            dropped === 1
+        lastSelfiesRef.current = kept; // kept in memory only, so the owner can re-check quickly
+
+        const droppedNote =
+          dropped === 0
+            ? ''
+            : dropped === 1
               ? 'One photo looked like a different person, so it was ignored.'
-              : `${dropped} photos looked like a different person, so they were ignored.`
-          );
-        }
+              : `${dropped} photos looked like a different person, so they were ignored.`;
+        setNotice([note, droppedNote].filter(Boolean).join(' '));
 
         throwIfAborted(signal);
 
-        // 2) Faces to compare with: the saved index, or (no index) a live scan.
+        // Faces to compare with: the saved index, or (no index yet) a live scan.
         let faces: StoredFace[];
 
         if (storedRef.current) {
+          setStatus('Searching the gallery…');
           faces = storedFacesRef.current;
         } else {
-          setStatus('Searching the gallery…');
+          setStatus('Scanning the gallery…');
           const activeJob = ensureJob();
           job = activeJob;
 
@@ -2198,27 +2525,19 @@ export default function FaceRecognitionPanel({
 
         if (!faces.length) throw new Error('No faces are available to search yet.');
 
-        // 3) Decide: only this person.
         setStatus('Checking matches…');
-        const { matches: found, info: matchInfo } = matchPerson(faces, selfies, sim);
+        const result = await matchPerson(faces, selfies, sim, strictRef.current * STRICT_STEP);
+        throwIfAborted(signal);
 
-        const byId = new Map(photosRef.current.map((p) => [p.id, p]));
-        const list: Match[] = [];
-        for (const m of found) {
-          const photo = byId.get(m.photoId);
-          if (photo) list.push({ photo, score: m.score, tier: m.tier, focus: m.at });
-        }
-
+        const list = toMatches(result.matches);
         setMatches(list);
-        setInfo(matchInfo);
+        setInfo(result.info);
         setHasSearched(true);
 
         const n = list.filter((m) => m.tier === 'found').length;
         const took = (performance.now() - startedAt) / 1000;
         setStatus(
-          n
-            ? `${n} photo${n === 1 ? '' : 's'} found in ${took.toFixed(1)}s`
-            : 'No sure matches'
+          n ? `${n} photo${n === 1 ? '' : 's'} found in ${took.toFixed(1)}s` : 'No sure matches'
         );
       } catch (e) {
         if (isAbort(e)) {
@@ -2236,13 +2555,177 @@ export default function FaceRecognitionPanel({
         }
         signal.removeEventListener('abort', stopJobOnAbort);
         if (job && listener) job.listeners.delete(listener);
-        selfies.length = 0; // selfie face data is dropped here
-        searchCtlRef.current = null;
-        searchBusyRef.current = false;
-        setBusy(false);
       }
     },
-    [ensureJob, galleryId, revokeThumbs]
+    [ensureJob, galleryId, toMatches]
+  );
+
+  // Uploaded photo(s) -> the person to look for.
+  const search = useCallback(
+    async (files: File[]) => {
+      files = files.slice(0, MAX_SELFIES);
+      if (!files.length || !humanRef.current || !simRef.current) return;
+
+      const signal = begin();
+      if (!signal) return;
+
+      try {
+        const auto: FaceChoice[] = [];
+        const items: ChooseItem[] = [];
+        let empty = 0;
+
+        for (const file of files) {
+          let result: { faces: FaceChoice[]; clear: boolean };
+
+          try {
+            result = await analyzeFile(file, signal);
+          } catch (e) {
+            if (isAbort(e)) throw e;
+            console.warn('Photo skipped:', e);
+            result = { faces: [], clear: false };
+          }
+
+          if (!result.faces.length) {
+            empty++;
+            continue;
+          }
+
+          if (result.clear) auto.push(result.faces[0]);
+          else items.push({ thumb: URL.createObjectURL(file), faces: result.faces, picked: null });
+        }
+
+        if (!auto.length && !items.length) {
+          throw new Error('No face found. Try a clear, well-lit photo facing the camera.');
+        }
+
+        const note =
+          empty === 0
+            ? ''
+            : empty === 1
+              ? 'One photo had no clear face and was ignored.'
+              : `${empty} photos had no clear face and were ignored.`;
+
+        const chips = auto.map((f) => f.crop).filter(Boolean);
+        setFaceChips(chips);
+
+        // Several people in the photo: ask which one is the person to find.
+        if (items.length) {
+          setChoose({ items, auto, note });
+          setStatus('Which one is you?');
+          return;
+        }
+
+        await runMatch(
+          auto.map((f) => f.embedding),
+          signal,
+          note
+        );
+      } catch (e) {
+        if (isAbort(e)) {
+          setStatus('Search stopped.');
+        } else {
+          setError(e instanceof Error ? e.message : 'Face search failed.');
+          setStatus('Search could not be completed.');
+        }
+      } finally {
+        end();
+      }
+    },
+    [analyzeFile, begin, end, runMatch]
+  );
+
+  const pickFace = useCallback((itemIndex: number, faceId: string) => {
+    setChoose((prev) =>
+      prev
+        ? {
+            ...prev,
+            items: prev.items.map((it, i) => (i === itemIndex ? { ...it, picked: faceId } : it)),
+          }
+        : prev
+    );
+  }, []);
+
+  const continueChoice = useCallback(
+    async (state: ChooseState) => {
+      const signal = begin();
+      if (!signal) return;
+
+      try {
+        const picks = state.items
+          .map((it) => it.faces.find((f) => f.id === it.picked))
+          .filter((f): f is FaceChoice => !!f);
+        const all = [...state.auto, ...picks];
+
+        state.items.forEach((it) => URL.revokeObjectURL(it.thumb));
+        setChoose(null);
+        setFaceChips(all.map((f) => f.crop).filter(Boolean));
+
+        await runMatch(
+          all.map((f) => f.embedding),
+          signal,
+          state.note
+        );
+      } catch (e) {
+        if (!isAbort(e)) setError(e instanceof Error ? e.message : 'Face search failed.');
+      } finally {
+        end();
+      }
+    },
+    [begin, end, runMatch]
+  );
+
+  // As soon as every photo has its face chosen, the search continues by itself.
+  useEffect(() => {
+    if (!choose || busy) return;
+    if (!choose.items.every((it) => it.picked)) return;
+
+    const timer = setTimeout(() => void continueChoice(choose), 280);
+    return () => clearTimeout(timer);
+  }, [choose, busy, continueChoice]);
+
+  const cancelChoice = () => {
+    chooseRef.current?.items.forEach((it) => URL.revokeObjectURL(it.thumb));
+    setChoose(null);
+    setFaceChips([]);
+    setStatus('Ready');
+  };
+
+  // Owner: Looser / Balanced / Stricter without scanning or detecting again.
+  const rematch = useCallback(
+    async (level: number) => {
+      strictRef.current = level;
+      setStrict(level);
+
+      const sim = simRef.current;
+      const selfies = lastSelfiesRef.current;
+      if (!sim || !selfies.length || searchBusyRef.current) return;
+
+      const faces = storedRef.current
+        ? storedFacesRef.current
+        : collectFacesFromIndex(getIndex(galleryId));
+      if (!faces.length) return;
+
+      const result = await matchPerson(faces, selfies, sim, level * STRICT_STEP);
+      const list = toMatches(result.matches);
+
+      setMatches(list);
+      setInfo(result.info);
+      setSelected(new Set());
+
+      const n = list.filter((m) => m.tier === 'found').length;
+      setStatus(n ? `${n} photo${n === 1 ? '' : 's'} found` : 'No sure matches');
+    },
+    [galleryId, toMatches]
+  );
+
+  const handleFiles = useCallback(
+    (list: FileList | File[] | null) => {
+      const files = Array.from(list || [])
+        .filter((file) => file.type.startsWith('image/'))
+        .slice(0, MAX_SELFIES);
+      if (files.length) void search(files);
+    },
+    [search]
   );
 
   const stopSearch = () => {
@@ -2253,13 +2736,135 @@ export default function FaceRecognitionPanel({
   const clearSearch = () => {
     stopSearch();
     setMatches([]);
+    setInfo(null);
     setHasSearched(false);
     setError('');
     setNotice('');
     setViewer(null);
-    revokeThumbs();
+    setFaceChips([]);
+    setSelectMode(false);
+    setSelected(new Set());
+    lastSelfiesRef.current = [];
     setStatus('Ready');
   };
+
+  /* ------------------------------- downloads ------------------------------- */
+
+  const downloadOne = useCallback(async (photo: GalleryPhoto) => {
+    if (dlCtlRef.current) return;
+
+    const ctl = new AbortController();
+    dlCtlRef.current = ctl;
+    setDl({ done: 0, total: 1, label: 'Saving photo' });
+
+    try {
+      const blob = await fetchBlob(photo.url, ctl.signal);
+      saveBlob(blob, fileNameFor(photo, blob));
+    } catch (e) {
+      if (!isAbort(e)) {
+        setNotice('Could not save the photo directly, so it was opened in a new tab.');
+        window.open(photo.url, '_blank', 'noopener');
+      }
+    } finally {
+      dlCtlRef.current = null;
+      setDl(null);
+    }
+  }, []);
+
+  const downloadMany = useCallback(
+    async (list: GalleryPhoto[]) => {
+      if (!list.length || dlCtlRef.current) return;
+
+      if (list.length === 1) {
+        await downloadOne(list[0]);
+        return;
+      }
+
+      const ctl = new AbortController();
+      dlCtlRef.current = ctl;
+      const { signal } = ctl;
+
+      const total = list.length;
+      const used = new Set<string>();
+      let bucket: { name: string; data: Uint8Array }[] = [];
+      let bytes = 0;
+      let part = 1;
+      let failed = 0;
+
+      const flush = async (last: boolean) => {
+        if (!bucket.length) return;
+
+        setDl((d) => ({ done: d?.done ?? 0, total, label: 'Packing zip…' }));
+        await waitForPaint();
+
+        const blob = buildZipBlob(bucket);
+        saveBlob(blob, last && part === 1 ? 'hafash-photos.zip' : `hafash-photos-${part}.zip`);
+
+        part++;
+        bucket = [];
+        bytes = 0;
+        await new Promise((resolve) => setTimeout(resolve, 500));
+      };
+
+      try {
+        setDl({ done: 0, total, label: 'Downloading' });
+
+        // Up to 3 photos are fetched ahead while the previous one is added to the zip.
+        const jobs = new Map<number, Promise<Blob | null>>();
+        const start = (i: number) => {
+          if (i >= total || jobs.has(i)) return;
+          jobs.set(
+            i,
+            fetchBlob(list[i].url, signal).catch(() => null)
+          );
+        };
+
+        for (let i = 0; i < total; i++) {
+          for (let k = 0; k < 3; k++) start(i + k);
+
+          const blob = await jobs.get(i)!;
+          jobs.delete(i);
+          throwIfAborted(signal);
+
+          if (!blob) {
+            failed++;
+          } else {
+            const data = new Uint8Array(await blob.arrayBuffer());
+
+            if (bucket.length && bytes + data.length > tuning.zipBytes) await flush(false);
+
+            bucket.push({ name: uniqueName(fileNameFor(list[i], blob), used), data });
+            bytes += data.length;
+          }
+
+          setDl({ done: i + 1, total, label: 'Downloading' });
+        }
+
+        await flush(true);
+
+        setNotice(
+          failed ? `${failed} photo${failed === 1 ? '' : 's'} could not be downloaded.` : ''
+        );
+      } catch (e) {
+        if (!isAbort(e)) setNotice('The download stopped. Please try again.');
+      } finally {
+        dlCtlRef.current = null;
+        setDl(null);
+      }
+    },
+    [downloadOne, tuning.zipBytes]
+  );
+
+  const cancelDownload = () => dlCtlRef.current?.abort();
+
+  const toggleSelect = useCallback((photo: GalleryPhoto) => {
+    setSelected((prev) => {
+      const next = new Set(prev);
+      if (next.has(photo.id)) next.delete(photo.id);
+      else next.add(photo.id);
+      return next;
+    });
+  }, []);
 
   /* --------------------------------- render -------------------------------- */
 
@@ -2268,6 +2873,7 @@ export default function FaceRecognitionPanel({
   const maybe = useMemo(() => matches.filter((m) => m.tier === 'maybe'), [matches]);
   const locked = !ready || busy;
   const showBar = busy && indexState !== 'stored';
+  const canDownload = canOpenOriginal;
 
   useEffect(() => {
     const remaining = savingIndex ? Math.max(0, progress.total - progress.done) : pending;
@@ -2280,12 +2886,15 @@ export default function FaceRecognitionPanel({
   }, [found.length, hasSearched, onCountChange]);
 
   const pick = (event: ChangeEvent<HTMLInputElement>) => {
-    const files = Array.from(event.target.files || [])
-      .filter((file) => file.type.startsWith('image/'))
-      .slice(0, MAX_SELFIES);
+    const files = event.target.files;
+    handleFiles(files);
     event.target.value = '';
-    if (!files.length) return;
-    void search(files);
+  };
+
+  const onDrop = (event: DragEvent<HTMLLabelElement>) => {
+    event.preventDefault();
+    setDragOver(false);
+    if (!locked) handleFiles(event.dataTransfer.files);
   };
 
   const foundItems = useMemo<GridItem[]>(
@@ -2299,13 +2908,11 @@ export default function FaceRecognitionPanel({
 
   if (!open || typeof document === 'undefined') return null;
 
-  const showStart = !busy && !hasSearched;
-  const cardCls = `group flex flex-1 cursor-pointer flex-col items-center gap-3 rounded-2xl border border-white/10 bg-gradient-to-b from-white/[0.05] to-white/[0.02] px-4 py-8 text-center transition duration-300 hover:-translate-y-0.5 hover:border-primary/60 hover:from-primary/10 ${
-    locked ? 'pointer-events-none opacity-50' : ''
-  }`;
-
+  const showStart = !busy && !hasSearched && !choose;
   const vItem = viewer ? viewer.items[viewer.i] : null;
   const pct = (v: number) => `${Math.round(v * 100)}%`;
+  const selectedPhotos = found.filter((m) => selected.has(m.photo.id)).map((m) => m.photo);
+  const dlPercent = dl && dl.total ? Math.round((dl.done / dl.total) * 100) : 0;
 
   return createPortal(
     <div
@@ -2315,6 +2922,15 @@ export default function FaceRecognitionPanel({
       aria-modal="true"
       aria-label="Find my photos"
     >
+      <style>{`
+        @keyframes fm-in {
+          from { opacity: 0; transform: translateY(10px) scale(0.98); }
+          to { opacity: 1; transform: none; }
+        }
+        .fm-in { animation: fm-in 0.45s cubic-bezier(0.2, 0.7, 0.2, 1) both; }
+        @media (prefers-reduced-motion: reduce) { .fm-in { animation: none; } }
+      `}</style>
+
       <div
         onClick={(e) => e.stopPropagation()}
         className="relative flex max-h-[94vh] w-full flex-col overflow-hidden rounded-t-3xl border border-white/10 bg-[#0c0c0c] text-white shadow-[0_40px_120px_rgba(0,0,0,0.75)] sm:max-w-3xl sm:rounded-3xl"
@@ -2336,7 +2952,7 @@ export default function FaceRecognitionPanel({
                   ? found.length
                     ? `${found.length} photo${found.length === 1 ? '' : 's'} with you in them`
                     : 'We could not find a sure match'
-                  : 'Add a selfie and we will find every photo you are in.'}
+                  : 'Upload a clear photo of yourself and we will find every photo you are in.'}
               </p>
             </div>
           </div>
@@ -2367,46 +2983,44 @@ export default function FaceRecognitionPanel({
             </p>
           )}
 
-          {/* Start */}
+          {/* Start: one upload card */}
           {showStart && (
             <>
-              <div className="flex flex-col gap-3 sm:flex-row">
-                <label className={cardCls}>
-                  <span className="flex h-14 w-14 items-center justify-center rounded-full bg-primary text-primary-foreground shadow-[0_10px_30px_rgba(212,175,55,0.35)] transition group-hover:scale-105">
-                    <Camera className="h-6 w-6" />
-                  </span>
-                  <span className="font-semibold">Take a selfie</span>
-                  <span className="text-xs text-white/55">Use your front camera</span>
-                  <input
-                    className="sr-only"
-                    type="file"
-                    accept="image/*"
-                    capture="user"
-                    disabled={locked}
-                    onChange={pick}
-                  />
-                </label>
+              <label
+                onDragOver={(e) => {
+                  e.preventDefault();
+                  if (!locked) setDragOver(true);
+                }}
+                onDragLeave={() => setDragOver(false)}
+                onDrop={onDrop}
+                className={`group mx-auto flex max-w-md cursor-pointer flex-col items-center gap-3 rounded-3xl border border-dashed px-6 py-10 text-center transition duration-300 ${
+                  dragOver
+                    ? 'border-primary bg-primary/10'
+                    : 'border-white/15 bg-gradient-to-b from-white/[0.05] to-white/[0.02] hover:-translate-y-0.5 hover:border-primary/60'
+                } ${locked ? 'pointer-events-none opacity-50' : ''}`}
+              >
+                <span className="flex h-16 w-16 items-center justify-center rounded-full bg-primary text-primary-foreground shadow-[0_10px_30px_rgba(212,175,55,0.35)] transition group-hover:scale-105">
+                  <ImagePlus className="h-7 w-7" />
+                </span>
+                <span className="text-lg font-semibold">Upload your photo</span>
+                <span className="text-sm text-white/60">
+                  Tap to choose, or drop it here. Up to {MAX_SELFIES} clear photos of you.
+                </span>
+                <input
+                  className="sr-only"
+                  type="file"
+                  accept="image/*"
+                  multiple
+                  disabled={locked}
+                  onChange={pick}
+                />
+              </label>
 
-                <label className={cardCls}>
-                  <span className="flex h-14 w-14 items-center justify-center rounded-full border border-primary/50 text-primary transition group-hover:scale-105">
-                    <ImagePlus className="h-6 w-6" />
-                  </span>
-                  <span className="font-semibold">Upload a photo</span>
-                  <span className="text-xs text-white/55">
-                    Pick up to {MAX_SELFIES} from your gallery
-                  </span>
-                  <input
-                    className="sr-only"
-                    type="file"
-                    accept="image/*"
-                    multiple
-                    disabled={locked}
-                    onChange={pick}
-                  />
-                </label>
-              </div>
+              <p className="mx-auto mt-4 max-w-md text-center text-xs text-white/60">
+                Wearing something different? No problem. We match your face, not your clothes.
+              </p>
 
-              <div className="mt-5 flex flex-wrap justify-center gap-2 text-[11px] text-white/60">
+              <div className="mt-4 flex flex-wrap justify-center gap-2 text-[11px] text-white/60">
                 {['Face the camera', 'Good light', 'No sunglasses or mask', 'Only you in the photo'].map(
                   (tip) => (
                     <span key={tip} className="rounded-full border border-white/10 bg-white/[0.03] px-3 py-1">
@@ -2424,20 +3038,90 @@ export default function FaceRecognitionPanel({
             </>
           )}
 
+          {/* Which face is you? (only when the photo has several people) */}
+          {choose && !busy && (
+            <div className="py-4">
+              <div className="mb-5 text-center">
+                <h3 className="font-headline text-lg font-semibold">Which one is you?</h3>
+                <p className="mt-1 text-sm text-white/60">
+                  We found more than one face. Tap yourself and we start right away.
+                </p>
+              </div>
+
+              <div className="space-y-4">
+                {choose.items.map((item, index) => (
+                  <div
+                    key={item.thumb}
+                    className="rounded-2xl border border-white/10 bg-white/[0.03] p-4"
+                  >
+                    <div className="flex items-center gap-4">
+                      <img
+                        src={item.thumb}
+                        alt="Your uploaded photo"
+                        className="h-24 w-[4.5rem] shrink-0 rounded-xl object-cover"
+                      />
+                      <div className="flex flex-wrap gap-3">
+                        {item.faces.map((face) => {
+                          const active = item.picked === face.id;
+                          return (
+                            <button
+                              key={face.id}
+                              type="button"
+                              onClick={() => pickFace(index, face.id)}
+                              aria-label="This is me"
+                              aria-pressed={active}
+                              className={`flex h-16 w-16 items-center justify-center overflow-hidden rounded-full border-2 bg-white/5 transition ${
+                                active
+                                  ? 'scale-105 border-primary shadow-[0_0_0_4px_rgba(212,175,55,0.25)]'
+                                  : 'border-white/20 hover:border-primary/60'
+                              }`}
+                            >
+                              {face.crop ? (
+                                <img src={face.crop} alt="" className="h-full w-full object-cover" />
+                              ) : (
+                                <ScanFace className="h-6 w-6 text-white/50" />
+                              )}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  </div>
+                ))}
+              </div>
+
+              <div className="mt-5 text-center">
+                <button
+                  type="button"
+                  onClick={cancelChoice}
+                  className="rounded-full border border-white/20 px-5 py-2 text-sm text-white/80 transition hover:bg-white/10"
+                >
+                  Choose another photo
+                </button>
+              </div>
+            </div>
+          )}
+
           {/* Searching */}
           {busy && (
             <div className="flex flex-col items-center py-8 text-center">
               <div className="relative flex items-center justify-center">
                 <span className="absolute h-28 w-28 animate-ping rounded-full bg-primary/20" />
                 <div className="relative flex -space-x-3">
-                  {selfieThumbs.map((src, i) => (
-                    <img
-                      key={src}
-                      src={src}
-                      alt={`Selfie ${i + 1}`}
-                      className="h-20 w-20 rounded-full border-2 border-primary object-cover shadow-xl"
-                    />
-                  ))}
+                  {faceChips.length > 0 ? (
+                    faceChips.map((src, i) => (
+                      <img
+                        key={`${i}-${src.length}`}
+                        src={src}
+                        alt={`Face ${i + 1}`}
+                        className="h-20 w-20 rounded-full border-2 border-primary object-cover shadow-xl"
+                      />
+                    ))
+                  ) : (
+                    <span className="flex h-20 w-20 items-center justify-center rounded-full border-2 border-primary/60 bg-white/5">
+                      <ScanFace className="h-8 w-8 text-primary" />
+                    </span>
+                  )}
                 </div>
               </div>
               <p className="mt-6 flex items-center gap-2 text-base font-semibold">
@@ -2481,7 +3165,12 @@ export default function FaceRecognitionPanel({
                 key="live"
                 items={foundItems}
                 isOwner={isOwner}
+                selectMode={false}
+                selected={selected}
+                canDownload={false}
                 onOpen={(i) => setViewer({ items: foundItems, i })}
+                onToggle={toggleSelect}
+                onDownload={(p) => void downloadOne(p)}
               />
             </div>
           )}
@@ -2492,11 +3181,11 @@ export default function FaceRecognitionPanel({
               <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
                 <div className="flex items-center gap-3">
                   <div className="flex -space-x-2">
-                    {selfieThumbs.map((src, i) => (
+                    {faceChips.map((src, i) => (
                       <img
-                        key={src}
+                        key={`${i}-${src.length}`}
                         src={src}
-                        alt={`Selfie ${i + 1}`}
+                        alt={`Face ${i + 1}`}
                         className="h-10 w-10 rounded-full border-2 border-primary object-cover"
                       />
                     ))}
@@ -2510,18 +3199,75 @@ export default function FaceRecognitionPanel({
                 <button
                   type="button"
                   onClick={clearSearch}
-                  className="rounded-full bg-primary px-4 py-2 text-xs font-semibold text-primary-foreground transition hover:bg-primary/90"
+                  className="rounded-full border border-white/20 px-4 py-2 text-xs font-semibold text-white/85 transition hover:bg-white/10"
                 >
                   Search again
                 </button>
               </div>
+
+              {found.length > 0 && canDownload && (
+                <div className="mb-4 flex flex-wrap items-center gap-2">
+                  {selectMode ? (
+                    <>
+                      <button
+                        type="button"
+                        onClick={() => void downloadMany(selectedPhotos)}
+                        disabled={!selectedPhotos.length || !!dl}
+                        className="flex items-center gap-2 rounded-full bg-primary px-4 py-2 text-xs font-semibold text-primary-foreground transition hover:bg-primary/90 disabled:opacity-50"
+                      >
+                        <Download className="h-4 w-4" /> Download ({selectedPhotos.length})
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setSelected(new Set(found.map((m) => m.photo.id)))}
+                        className="rounded-full border border-white/20 px-4 py-2 text-xs font-semibold text-white/85 transition hover:bg-white/10"
+                      >
+                        Select all
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setSelectMode(false);
+                          setSelected(new Set());
+                        }}
+                        className="rounded-full border border-white/20 px-4 py-2 text-xs font-semibold text-white/85 transition hover:bg-white/10"
+                      >
+                        Cancel
+                      </button>
+                    </>
+                  ) : (
+                    <>
+                      <button
+                        type="button"
+                        onClick={() => void downloadMany(found.map((m) => m.photo))}
+                        disabled={!!dl}
+                        className="flex items-center gap-2 rounded-full bg-primary px-4 py-2 text-xs font-semibold text-primary-foreground transition hover:bg-primary/90 disabled:opacity-50"
+                      >
+                        <Download className="h-4 w-4" /> Download all ({found.length})
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setSelectMode(true)}
+                        className="rounded-full border border-white/20 px-4 py-2 text-xs font-semibold text-white/85 transition hover:bg-white/10"
+                      >
+                        Select
+                      </button>
+                    </>
+                  )}
+                </div>
+              )}
 
               {foundItems.length > 0 ? (
                 <ResultGrid
                   key="found"
                   items={foundItems}
                   isOwner={isOwner}
+                  selectMode={selectMode}
+                  selected={selected}
+                  canDownload={canDownload}
                   onOpen={(i) => setViewer({ items: foundItems, i })}
+                  onToggle={toggleSelect}
+                  onDownload={(p) => void downloadOne(p)}
                 />
               ) : (
                 <div className="rounded-2xl border border-white/10 bg-white/[0.03] p-8 text-center">
@@ -2557,7 +3303,12 @@ export default function FaceRecognitionPanel({
                         items={maybeItems}
                         muted
                         isOwner={isOwner}
+                        selectMode={false}
+                        selected={selected}
+                        canDownload={canDownload}
                         onOpen={(i) => setViewer({ items: maybeItems, i })}
+                        onToggle={toggleSelect}
+                        onDownload={(p) => void downloadOne(p)}
                       />
                     </>
                   )}
@@ -2619,12 +3370,42 @@ export default function FaceRecognitionPanel({
                   </p>
                 )}
               </div>
+
+              <div className="mt-4">
+                <p className="mb-2 text-xs text-white/60">
+                  Match strictness (re-checks your last search instantly)
+                </p>
+                <div className="inline-flex overflow-hidden rounded-full border border-white/15 text-xs font-semibold">
+                  {[
+                    { v: -1, label: 'Looser' },
+                    { v: 0, label: 'Balanced' },
+                    { v: 1, label: 'Stricter' },
+                  ].map((option) => (
+                    <button
+                      key={option.v}
+                      type="button"
+                      onClick={() => void rematch(option.v)}
+                      className={`px-4 py-2 transition ${
+                        strict === option.v
+                          ? 'bg-primary text-primary-foreground'
+                          : 'text-white/80 hover:bg-white/10'
+                      }`}
+                    >
+                      {option.label}
+                    </button>
+                  ))}
+                </div>
+                <p className="mt-2 text-[11px] text-white/40">
+                  Wrong people showing up? Choose Stricter. Missing your own photos? Choose Looser.
+                </p>
+              </div>
+
               {ready && indexState === 'stored' && !busy && !savingIndex && (
                 <button
                   type="button"
                   onClick={() => void indexNew()}
                   disabled={syncing}
-                  className="mr-2 mt-3 rounded-full border border-primary/50 px-4 py-2 text-xs font-semibold text-primary transition hover:bg-primary/10 disabled:opacity-50"
+                  className="mr-2 mt-4 rounded-full border border-primary/50 px-4 py-2 text-xs font-semibold text-primary transition hover:bg-primary/10 disabled:opacity-50"
                 >
                   {syncing ? `Indexing… (${pending} left)` : 'Index new photos'}
                 </button>
@@ -2635,7 +3416,7 @@ export default function FaceRecognitionPanel({
                   type="button"
                   onClick={() => void saveIndex()}
                   disabled={savingIndex}
-                  className="mt-3 rounded-full border border-primary/50 px-4 py-2 text-xs font-semibold text-primary transition hover:bg-primary/10 disabled:opacity-50"
+                  className="mt-4 rounded-full border border-primary/50 px-4 py-2 text-xs font-semibold text-primary transition hover:bg-primary/10 disabled:opacity-50"
                 >
                   {savingIndex
                     ? 'Building index…'
@@ -2651,6 +3432,34 @@ export default function FaceRecognitionPanel({
             </details>
           )}
         </div>
+
+        {/* Download progress */}
+        {dl && (
+          <div className="absolute inset-x-4 bottom-4 z-20 rounded-2xl border border-white/10 bg-[#141414]/95 p-4 shadow-2xl backdrop-blur sm:inset-x-8">
+            <div className="flex items-center justify-between gap-3 text-sm">
+              <span className="flex items-center gap-2 font-medium">
+                <Loader2 className="h-4 w-4 animate-spin text-primary" />
+                {dl.label}
+                {dl.total > 1 ? ` · ${dl.done} / ${dl.total}` : ''}
+              </span>
+              <button
+                type="button"
+                onClick={cancelDownload}
+                className="text-xs font-semibold text-white/70 transition hover:text-white"
+              >
+                Cancel
+              </button>
+            </div>
+            {dl.total > 1 && (
+              <div className="mt-3 h-1.5 overflow-hidden rounded-full bg-white/10">
+                <div
+                  className="h-full rounded-full bg-gradient-to-r from-primary/70 to-primary transition-all"
+                  style={{ width: `${dlPercent}%` }}
+                />
+              </div>
+            )}
+          </div>
+        )}
 
         {/* Viewer */}
         {vItem && viewer && (
@@ -2675,17 +3484,20 @@ export default function FaceRecognitionPanel({
             </div>
 
             <div className="absolute right-4 top-4 flex gap-2">
-              {canOpenOriginal && (
-                <a
-                  href={vItem.photo.url}
-                  target="_blank"
-                  rel="noreferrer"
-                  onClick={(e) => e.stopPropagation()}
-                  aria-label="Open full size"
-                  className="flex h-10 w-10 items-center justify-center rounded-full bg-white/10 text-white hover:bg-white/20"
+              {canDownload && (
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    void downloadOne(vItem.photo);
+                  }}
+                  disabled={!!dl}
+                  aria-label="Save this photo"
+                  className="flex h-10 items-center gap-2 rounded-full bg-primary px-4 text-sm font-semibold text-primary-foreground transition hover:bg-primary/90 disabled:opacity-60"
                 >
-                  <Download className="h-5 w-5" />
-                </a>
+                  {dl ? <Loader2 className="h-4 w-4 animate-spin" /> : <Download className="h-4 w-4" />}
+                  Save
+                </button>
               )}
               <button
                 type="button"
